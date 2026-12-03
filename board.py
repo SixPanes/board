@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -21,16 +22,24 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Optional
+from typing import Any, Optional, Protocol
 
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([a-zA-Z][a-zA-Z0-9_-]*)")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 VALID_HERDR_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 SLASH_COMMANDS: list[tuple[str, str]] = [
+    ("/ch", "Switch or list channels (/ch [name])"),
+    ("/to", "Toggle sticky @target recipients"),
+    ("/y", "Answer pending ask with yes"),
+    ("/n", "Answer pending ask with no"),
+    ("/r", "Reply to pending attention (/r <text>)"),
+    ("/ok", "Dismiss pending attention"),
+    ("/1-9", "Pick numbered choice on pending ask"),
     ("/compact", "Compact agent (/compact <target|all|self> [msg])"),
     ("/focus", "Focus target agent pane"),
     ("/peek", "Read recent output from target agent"),
@@ -58,6 +67,55 @@ def strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", text)
 
 
+def sanitize_message_body(text: str) -> str:
+    """Strip ANSI escape sequences and C0/C1 control chars while preserving newlines."""
+    cleaned = strip_ansi(text.replace("\r\n", "\n").replace("\r", "\n"))
+    return re.sub(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", "", cleaned)
+
+
+def char_width(ch: str) -> int:
+    if not ch or ch == "\n":
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def str_width(text: str) -> int:
+    return sum(char_width(c) for c in text)
+
+
+def wrap_line_by_width(text: str, max_w: int) -> list[str]:
+    """Word-wrap a single line (no newlines) to fit within max_w display columns."""
+    max_w = max(1, max_w)
+    if not text:
+        return [""]
+    out: list[str] = []
+    cur = ""
+    cur_w = 0
+    for tok in re.findall(r"\S+|\s+", text):
+        tw = str_width(tok)
+        if cur and cur_w + tw > max_w:
+            out.append(cur.rstrip())
+            cur = ""
+            cur_w = 0
+            if tok.isspace():
+                continue
+        if tw <= max_w:
+            cur += tok
+            cur_w += tw
+        else:
+            for ch in tok:
+                cw = char_width(ch)
+                if cur and cur_w + cw > max_w:
+                    out.append(cur)
+                    cur = ""
+                    cur_w = 0
+                cur += ch
+                cur_w += cw
+    if cur or not out:
+        out.append(cur.rstrip() if cur.strip() else cur)
+    return out
+
+
 def fmt_ts(ts: float) -> str:
     return datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S")
 
@@ -70,7 +128,7 @@ def extract_mentions(body: str) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for m in MENTION_RE.finditer(body):
-        tok = m.group(1)
+        tok = m.group(1).lower()
         if tok not in seen:
             seen.add(tok)
             out.append(tok)
@@ -155,8 +213,10 @@ class BoardStore:
                 sender TEXT NOT NULL,
                 body TEXT NOT NULL,
                 kind TEXT NOT NULL DEFAULT 'post',
+                severity TEXT NOT NULL DEFAULT 'info',
                 reply_to INTEGER,
-                mentions_json TEXT NOT NULL DEFAULT '[]'
+                mentions_json TEXT NOT NULL DEFAULT '[]',
+                meta_json TEXT NOT NULL DEFAULT '{}'
             );
             CREATE TABLE IF NOT EXISTS deliveries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -168,17 +228,31 @@ class BoardStore:
                 updated_at REAL NOT NULL,
                 last_error TEXT
             );
+            CREATE TABLE IF NOT EXISTS dismissed_attentions (
+                board TEXT NOT NULL,
+                message_id INTEGER NOT NULL,
+                dismissed_at REAL NOT NULL,
+                PRIMARY KEY (board, message_id)
+            );
             CREATE INDEX IF NOT EXISTS idx_messages_board_id ON messages(board, id);
             CREATE INDEX IF NOT EXISTS idx_deliveries_status ON deliveries(status, target_name);
+            CREATE INDEX IF NOT EXISTS idx_deliveries_msg_id ON deliveries(message_id);
             """
         )
-        # Migrate existing DBs lacking messages.channel
-        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(messages)").fetchall()}
-        if "channel" not in cols:
-            self.conn.execute("ALTER TABLE messages ADD COLUMN channel TEXT NOT NULL DEFAULT 'general'")
-        if "severity" not in cols:
-            self.conn.execute("ALTER TABLE messages ADD COLUMN severity TEXT NOT NULL DEFAULT 'info'")
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_channel_id ON messages(board, channel, id)")
+        ver = int(self.conn.execute("PRAGMA user_version").fetchone()[0])
+        if ver < 1:
+            cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "channel" not in cols:
+                self.conn.execute("ALTER TABLE messages ADD COLUMN channel TEXT NOT NULL DEFAULT 'general'")
+            if "severity" not in cols:
+                self.conn.execute("ALTER TABLE messages ADD COLUMN severity TEXT NOT NULL DEFAULT 'info'")
+            if "meta_json" not in cols:
+                self.conn.execute("ALTER TABLE messages ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_channel_id ON messages(board, channel, id)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_deliveries_msg_id ON deliveries(message_id)")
+            self.conn.execute("PRAGMA user_version = 1")
+        else:
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_channel_id ON messages(board, channel, id)")
         self.conn.execute(
             "INSERT OR IGNORE INTO channels (name, description, created_at) VALUES ('general', 'Main board feed', ?)",
             (time.time(),),
@@ -188,13 +262,50 @@ class BoardStore:
     def close(self) -> None:
         self.conn.close()
 
+    def data_version(self) -> int:
+        row = self.conn.execute("PRAGMA data_version").fetchone()
+        return int(row[0]) if row else 0
+
     def _append_event(self, event: dict[str, Any]) -> None:
         line = json.dumps(event, separators=(",", ":"), ensure_ascii=False)
         try:
+            if self.events_file.exists() and self.events_file.stat().st_size >= 5 * 1024 * 1024:
+                rotated = self.events_file.with_name("events.jsonl.1")
+                os.replace(self.events_file, rotated)
             with open(self.events_file, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
         except OSError:
             pass
+
+    def _scrub_events_for_message(self, msg_id: int) -> None:
+        for path in (self.events_file, self.events_file.with_name("events.jsonl.1")):
+            if not path.exists():
+                continue
+            tmp = path.with_suffix(".jsonl.tmp")
+            try:
+                kept: list[str] = []
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    for raw in f:
+                        s = raw.strip()
+                        if not s:
+                            continue
+                        try:
+                            ev = json.loads(s)
+                        except json.JSONDecodeError:
+                            kept.append(raw)
+                            continue
+                        if ev.get("id") == msg_id or (isinstance(ev.get("message"), dict) and ev["message"].get("id") == msg_id):
+                            continue
+                        kept.append(raw)
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.writelines(kept)
+                os.replace(tmp, path)
+            except OSError:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
 
     def sync_state_snapshot(self) -> None:
         members = [dict(r) for r in self.list_members()]
@@ -334,7 +445,33 @@ class BoardStore:
         )
         self.conn.commit()
 
-    def advance_last_read(self, name: str, msg_id: int) -> None:
+    def get_last_read(self, name: str, channel: str = "general") -> int:
+        if channel and channel != "*":
+            ch = self.normalize_channel(channel)
+            row = self.conn.execute(
+                "SELECT last_read_id FROM channel_subs WHERE channel = ? AND member_name = ?",
+                (ch, name),
+            ).fetchone()
+            if row is not None:
+                return int(row["last_read_id"])
+        m = self.get_member(name)
+        return int(m["last_read_id"]) if m else 0
+
+    def advance_last_read(self, name: str, msg_id: int, channel: Optional[str] = None) -> None:
+        if channel and channel != "*":
+            ch = self.normalize_channel(channel)
+            self.create_channel(ch)
+            self.conn.execute(
+                """
+                INSERT INTO channel_subs (channel, member_name, last_read_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(channel, member_name) DO UPDATE SET
+                    last_read_id = MAX(channel_subs.last_read_id, excluded.last_read_id)
+                """,
+                (ch, name, msg_id),
+            )
+            self.conn.commit()
+            return
         self.conn.execute(
             "UPDATE members SET last_read_id = MAX(last_read_id, ?) WHERE name = ?",
             (msg_id, name),
@@ -413,21 +550,24 @@ class BoardStore:
         mentions: Optional[list[str]] = None,
         channel: str = "general",
         severity: str = "info",
+        meta: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         now = time.time()
         ch = self.normalize_channel(channel)
         sev = (severity or "info").lower()
         if sev not in ("info", "warn", "alert", "decision"):
             sev = "info"
+        clean_body = sanitize_message_body(body)
         self.create_channel(ch)
-        m_list = mentions if mentions is not None else extract_mentions(body)
+        m_list = [t.lower() for t in mentions] if mentions is not None else extract_mentions(clean_body)
         m_json = json.dumps(m_list)
+        meta_json = json.dumps(meta or {}, ensure_ascii=False)
         cur = self.conn.execute(
             """
-            INSERT INTO messages (board, channel, ts, sender, body, kind, severity, reply_to, mentions_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (board, channel, ts, sender, body, kind, severity, reply_to, mentions_json, meta_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (self.board_name, ch, now, sender, body, kind, sev, reply_to, m_json),
+            (self.board_name, ch, now, sender, clean_body, kind, sev, reply_to, m_json, meta_json),
         )
         self.conn.commit()
         msg_id = cur.lastrowid
@@ -437,6 +577,79 @@ class BoardStore:
         self._append_event({"type": "message_post", "ts": now, "board": self.board_name, "message": msg})
         self.sync_state_snapshot()
         return msg
+
+    def dismiss_attention(self, msg_id: int) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO dismissed_attentions (board, message_id, dismissed_at) VALUES (?, ?, ?)",
+            (self.board_name, msg_id, time.time()),
+        )
+        self.conn.commit()
+
+    def list_open_attentions(self, channel: Optional[str] = "general") -> list[dict[str, Any]]:
+        """Return unanswered asks (and recent unanswered @human mentions) in FIFO order."""
+        clauses = ["m.board = ?"]
+        params: list[Any] = [self.board_name]
+        if channel and channel != "*":
+            clauses.append("m.channel = ?")
+            params.append(self.normalize_channel(channel))
+        where = " AND ".join(clauses)
+        ask_rows = self.conn.execute(
+            f"""
+            SELECT m.* FROM messages m
+            WHERE {where}
+              AND m.kind = 'ask'
+              AND NOT EXISTS (
+                  SELECT 1 FROM messages r
+                  WHERE r.board = m.board AND r.reply_to = m.id
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM dismissed_attentions d
+                  WHERE d.board = m.board AND d.message_id = m.id
+              )
+            ORDER BY m.id ASC
+            """,
+            params,
+        ).fetchall()
+        asks = [dict(r) for r in ask_rows]
+        if asks:
+            return asks
+        human_handles = get_human_handles()
+        cand_rows = self.conn.execute(
+            f"""
+            SELECT m.* FROM messages m
+            WHERE {where}
+              AND m.kind NOT IN ('ask', 'ask_expired', 'hitl_reply')
+              AND NOT EXISTS (
+                  SELECT 1 FROM messages r
+                  WHERE r.board = m.board AND r.reply_to = m.id
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM dismissed_attentions d
+                  WHERE d.board = m.board AND d.message_id = m.id
+              )
+            ORDER BY m.id DESC LIMIT 50
+            """,
+            params,
+        ).fetchall()
+        mentions_out: list[dict[str, Any]] = []
+        for r in reversed(cand_rows):
+            mentions = json.loads(r["mentions_json"] or "[]")
+            if any(str(t).lower() in human_handles for t in mentions):
+                mentions_out.append(dict(r))
+        return mentions_out
+
+    def board_has_activity(self, board_name: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM messages WHERE board = ? LIMIT 1",
+            (board_name,),
+        ).fetchone()
+        if row is not None:
+            return True
+        row2 = self.conn.execute(
+            "SELECT 1 FROM members WHERE board = ? LIMIT 1",
+            (board_name,),
+        ).fetchone()
+        return row2 is not None
 
     def get_message(self, msg_id: int) -> Optional[dict[str, Any]]:
         row = self.conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
@@ -478,10 +691,11 @@ class BoardStore:
         return [dict(r) for r in rows]
 
     def edit_message(self, msg_id: int, new_body: str) -> Optional[dict[str, Any]]:
-        m_json = json.dumps(extract_mentions(new_body))
+        clean_body = sanitize_message_body(new_body)
+        m_json = json.dumps(extract_mentions(clean_body))
         cur = self.conn.execute(
             "UPDATE messages SET body = ?, mentions_json = ? WHERE id = ?",
-            (new_body, m_json, msg_id),
+            (clean_body, m_json, msg_id),
         )
         self.conn.commit()
         if cur.rowcount == 0:
@@ -569,6 +783,7 @@ class BoardStore:
         cur = self.conn.execute("DELETE FROM messages WHERE id = ?", (msg_id,))
         self.conn.commit()
         if cur.rowcount > 0:
+            self._scrub_events_for_message(msg_id)
             self._append_event({"type": "message_delete", "ts": time.time(), "board": self.board_name, "id": msg_id})
             self.sync_state_snapshot()
             return True
@@ -895,7 +1110,8 @@ class TmuxDriver(PaneDriver):
     def agent_prompt(self, target: str, text: str, machine: Optional[str] = None) -> tuple[bool, str]:
         if machine:
             return False, "tmux driver does not support remote --machine"
-        rc1, out1, err1 = self._run(["send-keys", "-t", target, "-l", text], timeout=10.0)
+        payload = " | ".join(ln.strip() for ln in text.splitlines() if ln.strip()) if "\n" in text else text
+        rc1, out1, err1 = self._run(["send-keys", "-t", target, "-l", payload], timeout=10.0)
         if rc1 != 0:
             return False, err1 or out1 or f"tmux send-keys failed (rc={rc1})"
         rc2, out2, err2 = self._run(["send-keys", "-t", target, "Enter"], timeout=5.0)
@@ -1072,17 +1288,16 @@ class Dispatcher:
             pass
 
     def dispatch_message(self, msg: dict[str, Any], force: bool = False) -> list[dict[str, Any]]:
-        if not self.herdr.enabled:
-            return []
         mentions = json.loads(msg.get("mentions_json") or "[]")
         ch = msg.get("channel") or "general"
         subs = self.store.list_channel_subs(ch) if ch != "general" else []
         if not mentions and not subs:
             return []
 
-        agents = self.herdr.agent_list()
+        agents = self.herdr.agent_list() if self.herdr.enabled else []
         targets: list[str] = []
         seen: set[str] = set()
+        sub_set = set(subs)
         for tok in mentions:
             if tok == "all":
                 for m in self.store.list_members():
@@ -1099,18 +1314,24 @@ class Dispatcher:
 
         results: list[dict[str, Any]] = []
         need_flush = False
+        human_handles = get_human_handles()
         for tok in targets:
-            if tok.lower() in get_human_handles():
+            if tok.lower() in human_handles:
                 rec = self.store.create_delivery(msg["id"], tok, status="attention", attempts=1)
                 results.append(rec)
                 notify_desktop(f"board: @{msg['sender']} -> @{tok}", msg["body"])
+                continue
+            if not self.herdr.enabled:
                 continue
             t_name, herdr_target, status = self._resolve_target(tok, agents)
             m_rec = self.store.get_member(t_name)
             t_machine = (m_rec.get("machine") or None) if m_rec else None
             if not herdr_target:
+                # Ignore unknown @tokens (e.g. @param / @decorator in code) unless explicitly registered/subscribed
+                if m_rec is None and tok not in sub_set:
+                    continue
                 rec = self.store.create_delivery(
-                    msg["id"], t_name, status="failed", attempts=0, last_error="target not found in members or live herdr agents"
+                    msg["id"], t_name, status="failed", attempts=0, last_error="target not found in members or live agents"
                 )
                 results.append(rec)
                 continue
@@ -1120,7 +1341,7 @@ class Dispatcher:
                     msg["id"], t_name, status="blocked", attempts=0, last_error="target agent is blocked"
                 )
                 self.herdr.notify(
-                    f"Herdr Board: @{t_name} blocked",
+                    f"Board: @{t_name} blocked",
                     f"Message #{msg['id']} from @{msg['sender']} is waiting",
                 )
                 results.append(rec)
@@ -1172,7 +1393,7 @@ class Dispatcher:
                 for d in d_list:
                     self.store.update_delivery(d["id"], "blocked", inc_attempt=False, last_error="target agent is blocked")
                 self.herdr.notify(
-                    f"Herdr Board: @{t_name} blocked",
+                    f"Board: @{t_name} blocked",
                     f"{len(d_list)} queued message(s) waiting",
                 )
                 continue
@@ -1231,6 +1452,38 @@ def get_human_handles() -> set[str]:
     return handles or set(DEFAULT_HUMAN_HANDLES)
 
 
+def default_human_handle() -> str:
+    """Return the first configured human handle (BOARD_HUMAN env, default 'human')."""
+    raw = os.environ.get("BOARD_HUMAN", "").strip()
+    if raw:
+        for h in raw.split(","):
+            cleaned = h.strip().lstrip("@").lower()
+            if cleaned:
+                return cleaned
+    return DEFAULT_HUMAN_HANDLES[0]
+
+
+def is_human_authorized(store: Any, sender: str, tui_secret: Optional[str] = None, expected_secret: Optional[str] = None) -> bool:
+    """Authorize posting as a reserved human handle via TUI secret or BOARD_HUMAN_KEY."""
+    if sender.strip().lstrip("@").lower() not in get_human_handles():
+        return True
+    if tui_secret and expected_secret and hmac.compare_digest(tui_secret, expected_secret):
+        return True
+    env_key = os.environ.get("BOARD_HUMAN_KEY", "").strip()
+    if not env_key:
+        return False
+    state_dir = getattr(store, "state_dir", None)
+    if state_dir is not None:
+        key_file = Path(state_dir) / "human.key"
+        if key_file.is_file():
+            try:
+                expected_key = key_file.read_text(encoding="utf-8").strip()
+                return bool(expected_key) and hmac.compare_digest(env_key, expected_key)
+            except OSError:
+                return False
+    return True
+
+
 def active_pane_id(driver: Optional[PaneDriver] = None) -> Optional[str]:
     if driver is not None:
         pid = driver.current_pane_id()
@@ -1270,10 +1523,14 @@ def notify_desktop(title: str, body: str) -> None:
         osa = shutil.which("osascript")
         if osa:
             try:
-                esc_t = title.replace('"', '\\"')
-                esc_b = body[:200].replace('"', '\\"')
                 subprocess.Popen(
-                    [osa, "-e", f'display notification "{esc_b}" with title "{esc_t}"'],
+                    [
+                        osa,
+                        "-e",
+                        "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+                        title[:200],
+                        body[:200],
+                    ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -1382,6 +1639,19 @@ def cmd_members(store: BoardStore, dispatcher: Dispatcher, args: argparse.Namesp
 
 def cmd_post(store: BoardStore, dispatcher: Dispatcher, args: argparse.Namespace) -> int:
     sender = resolve_caller_sender(store, args.sender)
+    if args.sender and not is_human_authorized(store, sender):
+        print(
+            f"board post: @{sender.lstrip('@')} is a reserved human handle (set BOARD_HUMAN_KEY or reply from board ui)",
+            file=sys.stderr,
+        )
+        return 1
+    if getattr(args, "stdin", False) or args.message == "-":
+        body = sys.stdin.read()
+    elif args.message is None:
+        print("board post: message body required (or pass '-' / --stdin)", file=sys.stderr)
+        return 2
+    else:
+        body = args.message
     ch = getattr(args, "channel", "general")
     cd_str = getattr(args, "cooldown", None)
     if cd_str:
@@ -1395,7 +1665,7 @@ def cmd_post(store: BoardStore, dispatcher: Dispatcher, args: argparse.Namespace
             return 0
     msg = store.post_message(
         sender=sender,
-        body=args.message,
+        body=body,
         reply_to=args.reply,
         channel=ch,
         severity=getattr(args, "severity", "info"),
@@ -1429,11 +1699,18 @@ def resolve_member_for_cursor(store: BoardStore, for_name: Optional[str]) -> Opt
 def cmd_read(store: BoardStore, args: argparse.Namespace) -> int:
     ch = getattr(args, "channel", "general")
     if args.unread:
-        member = resolve_member_for_cursor(store, args.for_name)
-        since = member["last_read_id"] if member else 0
-        msgs = store.read_messages(limit=0 if args.limit is None else args.limit, since_id=since, channel=ch)
+        if args.for_name:
+            member = store.get_member(args.for_name.lstrip("@"))
+            if member is None:
+                print(f"board read: unknown member @{args.for_name.lstrip('@')}", file=sys.stderr)
+                return 1
+        else:
+            member = resolve_member_for_cursor(store, None)
+        since = store.get_last_read(member["name"], ch) if member else 0
+        eff_limit = 50 if args.limit is None else args.limit
+        msgs = store.read_messages(limit=eff_limit, since_id=since, channel=ch)
         if member and msgs:
-            store.advance_last_read(member["name"], max(m["id"] for m in msgs))
+            store.advance_last_read(member["name"], max(m["id"] for m in msgs), channel=ch)
     else:
         limit = 10 if args.limit is None else args.limit
         msgs = store.read_messages(limit=limit, since_id=args.since, channel=ch)
@@ -1446,9 +1723,26 @@ def cmd_read(store: BoardStore, args: argparse.Namespace) -> int:
     return 0
 
 
+def _match_ask_choice(reply_body: str, choices: list[str]) -> tuple[str, Optional[int]]:
+    """Extract normalized choice and 1-based index from a HITL reply body."""
+    cleaned = re.sub(r"^(?:@[A-Za-z0-9_-]+\s+)+", "", reply_body.strip()).strip()
+    low = cleaned.lower()
+    for idx, ch in enumerate(choices, start=1):
+        if low == ch.lower():
+            return ch, idx
+    return cleaned or reply_body.strip(), None
+
+
 def cmd_ask(store: BoardStore, dispatcher: Dispatcher, args: argparse.Namespace) -> int:
     sender = resolve_caller_sender(store, args.sender)
+    if args.sender and not is_human_authorized(store, sender):
+        print(
+            f"board ask: @{sender.lstrip('@')} is a reserved human handle (set BOARD_HUMAN_KEY or use board ui)",
+            file=sys.stderr,
+        )
+        return 1
     target = args.target.lstrip("@")
+    ch = getattr(args, "channel", "general")
     choices_list = [c.strip() for c in (args.choices or "").split(",") if c.strip()]
     choices_s = f" [choices: {' | '.join(choices_list)}]" if choices_list else ""
     body = args.question if f"@{target}" in args.question else f"@{target} {args.question}"
@@ -1458,7 +1752,8 @@ def cmd_ask(store: BoardStore, dispatcher: Dispatcher, args: argparse.Namespace)
         sender=sender,
         body=body,
         kind="ask",
-        channel=getattr(args, "channel", "general"),
+        channel=ch,
+        meta={"choices": choices_list} if choices_list else None,
     )
     dispatcher.dispatch_message(msg)
     print(f"asked #{msg['id']} -> @{target}; waiting for reply...", file=sys.stderr)
@@ -1466,13 +1761,32 @@ def cmd_ask(store: BoardStore, dispatcher: Dispatcher, args: argparse.Namespace)
     while True:
         rows = store.read_messages(limit=0, since_id=msg["id"], channel="*")
         for r in rows:
-            if r["reply_to"] == msg["id"] or (r["sender"].lower() in get_human_handles() | {target.lower()} and r["id"] > msg["id"]):
+            if r.get("reply_to") == msg["id"] and r.get("kind") != "ask_expired":
                 if args.json:
-                    print(json.dumps(r, indent=2, ensure_ascii=False))
+                    choice, index = _match_ask_choice(r["body"], choices_list)
+                    payload = {
+                        "ask_id": msg["id"],
+                        "reply_id": r["id"],
+                        "by": r["sender"],
+                        "choice": choice,
+                        "index": index,
+                        "body": r["body"],
+                        "channel": r.get("channel", ch),
+                        "ts": r["ts"],
+                    }
+                    print(json.dumps(payload, indent=2, ensure_ascii=False))
                 else:
                     print(format_message_line(r))
                 return 0
         if deadline is not None and time.monotonic() >= deadline:
+            print(f"ask #{msg['id']} timed out after {args.timeout:g}s", file=sys.stderr)
+            store.post_message(
+                sender="board",
+                body=f"ask #{msg['id']} timed out after {args.timeout:g}s",
+                kind="ask_expired",
+                reply_to=msg["id"],
+                channel=ch,
+            )
             return 124
         time.sleep(0.25)
 
@@ -1534,13 +1848,22 @@ def cmd_wait(store: BoardStore, args: argparse.Namespace) -> int:
             print(f"board wait: invalid --grep regex: {exc}", file=sys.stderr)
             return 2
 
-    target_handle = args.for_name.lstrip("@") if args.for_name else None
-    member = resolve_member_for_cursor(store, args.for_name) if args.unread else None
+    ch = getattr(args, "channel", "general")
+    target_handle = args.for_name.lstrip("@").lower() if args.for_name else None
+    member: Optional[dict[str, Any]] = None
+    if args.unread:
+        if args.for_name:
+            member = store.get_member(args.for_name.lstrip("@"))
+            if member is None:
+                print(f"board wait: unknown member @{args.for_name.lstrip('@')}", file=sys.stderr)
+                return 1
+        else:
+            member = resolve_member_for_cursor(store, None)
 
     if args.since is not None:
         cursor = args.since
     elif args.unread:
-        cursor = member["last_read_id"] if member else 0
+        cursor = store.get_last_read(member["name"], ch) if member else 0
     else:
         cursor = store.max_message_id()
 
@@ -1561,13 +1884,13 @@ def cmd_wait(store: BoardStore, args: argparse.Namespace) -> int:
 
     try:
         while True:
-            candidates = store.read_messages(limit=0, since_id=cursor)
+            candidates = store.read_messages(limit=0, since_id=cursor, channel=ch)
             if candidates:
                 cursor = max(m["id"] for m in candidates)
                 matched = [m for m in candidates if _matches(m)]
                 if matched:
                     if args.unread and member:
-                        store.advance_last_read(member["name"], max(m["id"] for m in matched))
+                        store.advance_last_read(member["name"], max(m["id"] for m in matched), channel=ch)
                     if args.json:
                         print(json.dumps(matched, indent=2, ensure_ascii=False))
                     else:
@@ -1587,7 +1910,8 @@ def cmd_wait(store: BoardStore, args: argparse.Namespace) -> int:
 
 
 def cmd_watch(store: BoardStore, args: argparse.Namespace) -> int:
-    msgs = store.read_messages(limit=args.limit)
+    ch = getattr(args, "channel", "general")
+    msgs = store.read_messages(limit=args.limit, channel=ch)
     last_id = 0
     for m in msgs:
         print(format_message_line(m), flush=True)
@@ -1597,7 +1921,7 @@ def cmd_watch(store: BoardStore, args: argparse.Namespace) -> int:
     try:
         while True:
             time.sleep(0.5)
-            newer = store.read_messages(limit=0, since_id=last_id)
+            newer = store.read_messages(limit=0, since_id=last_id, channel=ch)
             for m in newer:
                 print(format_message_line(m), flush=True)
                 last_id = max(last_id, m["id"])
@@ -1664,6 +1988,87 @@ def cmd_edit_msg(store: BoardStore, args: argparse.Namespace) -> int:
         print(f"message #{args.id} not found", file=sys.stderr)
         return 1
     print(f"edited #{msg['id']}: {msg['body']}")
+    return 0
+
+
+def cmd_whoami(store: Any, driver: PaneDriver, args: argparse.Namespace) -> int:
+    pane_id = active_pane_id(driver)
+    member = store.find_member_by_pane(pane_id) if pane_id else None
+    sender = resolve_caller_sender(store, None, driver)
+    db_loc = getattr(store, "base_url", None) or str(getattr(store, "db_file", ""))
+    info = {
+        "sender": sender,
+        "member": member,
+        "board": store.board_name,
+        "db": db_loc,
+        "driver": driver.name,
+        "driver_enabled": driver.enabled,
+        "pane_id": pane_id,
+        "human_handles": sorted(get_human_handles()),
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+        return 0
+    reg_s = f"registered (@{member['name']}, status={member['status']})" if member else "unregistered"
+    print(f"@{sender} ({reg_s}) · board={store.board_name} · driver={driver.name} ({'on' if driver.enabled else 'off'}) · pane={pane_id or '-'} · store={db_loc}")
+    return 0
+
+
+def cmd_doctor(store: Any, driver: PaneDriver, args: argparse.Namespace) -> int:
+    pane_id = active_pane_id(driver)
+    bins = {
+        "herdr": shutil.which("herdr"),
+        "tmux": shutil.which("tmux"),
+        "tailscale": shutil.which("tailscale"),
+        "notify_send": shutil.which("notify-send"),
+        "osascript": shutil.which("osascript"),
+    }
+    db_info: dict[str, Any] = {}
+    state_dir = getattr(store, "state_dir", None)
+    db_file = getattr(store, "db_file", None)
+    if db_file is not None and hasattr(store, "conn"):
+        try:
+            u_ver = int(store.conn.execute("PRAGMA user_version").fetchone()[0])
+            j_mode = str(store.conn.execute("PRAGMA journal_mode").fetchone()[0])
+        except Exception as exc:
+            u_ver, j_mode = -1, str(exc)
+        db_info = {"path": str(db_file), "exists": Path(db_file).is_file(), "schema_version": u_ver, "journal_mode": j_mode}
+    else:
+        db_info = {"remote": getattr(store, "base_url", args.remote)}
+
+    tok_file = (Path(state_dir) / "serve.token") if state_dir is not None else None
+    serve_token = {
+        "env_set": bool(args.token or os.environ.get("BOARD_TOKEN")),
+        "token_file": str(tok_file) if tok_file else None,
+        "token_file_exists": bool(tok_file and tok_file.is_file()),
+    }
+    remote_info: dict[str, Any] = {"configured": bool(args.remote), "url": args.remote, "reachable": None}
+    if args.remote:
+        try:
+            r_store = RemoteBoardStore(args.remote, token=args.token, board_name=args.board)
+            health = r_store._req("GET", "/v1/health")
+            remote_info["reachable"] = bool(health.get("ok"))
+        except Exception as exc:
+            remote_info["reachable"] = False
+            remote_info["error"] = str(exc)
+
+    report = {
+        "driver": {"name": driver.name, "enabled": driver.enabled, "pane_id": pane_id},
+        "binaries": bins,
+        "db": db_info,
+        "schema_version": db_info.get("schema_version"),
+        "serve_token": serve_token,
+        "remote": remote_info,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+    print(f"driver:  {driver.name} (enabled={driver.enabled}, pane={pane_id or '-'})")
+    print("bins:    " + ", ".join(f"{k}={'ok' if v else 'missing'}" for k, v in bins.items()))
+    print(f"db:      {db_info}")
+    print(f"token:   env={serve_token['env_set']} file={serve_token['token_file_exists']}")
+    if args.remote:
+        print(f"remote:  {args.remote} reachable={remote_info['reachable']}")
     return 0
 
 
@@ -1796,18 +2201,27 @@ def cmd_compact(
 ) -> int:
     sender = resolve_caller_sender(store, args.sender)
     msg_text = " ".join(args.message).strip()
-    msg, outcomes = execute_compact(
-        store,
-        dispatcher,
-        herdr,
-        args.target,
-        msg_text,
-        sender,
-        args.delay,
-        args.force,
-        args.local,
-        args.db,
-    )
+    if isinstance(store, RemoteBoardStore):
+        msg, outcomes = store.compact(
+            target_arg=args.target,
+            message_text=msg_text,
+            sender=sender,
+            delay=args.delay,
+            force=args.force,
+        )
+    else:
+        msg, outcomes = execute_compact(
+            store,
+            dispatcher,
+            herdr,
+            args.target,
+            msg_text,
+            sender,
+            args.delay,
+            args.force,
+            args.local,
+            args.db,
+        )
     if args.json:
         print(json.dumps({"message": msg, "outcomes": outcomes}, indent=2, ensure_ascii=False))
         return 0
@@ -2008,40 +2422,13 @@ class EditViewerTUI:
                 continue
             if ch == curses.KEY_MOUSE:
                 try:
-                    _, mx, my, _, bstate = curses.getmouse()
+                    _, _, _, _, bstate = curses.getmouse()
                 except curses.error:
                     continue
                 if bstate & getattr(curses, "BUTTON4_PRESSED", 0):
-                    self.follow = False
-                    self.scroll_offset = min(max_scroll, self.scroll_offset + 3)
-                    continue
-                if bstate & getattr(curses, "BUTTON5_PRESSED", 0):
-                    self.scroll_offset = max(0, self.scroll_offset - 3)
-                    if self.scroll_offset == 0:
-                        self.follow = True
-                    continue
-                for ry, rx1, rx2, rkind, rval in self._click_regions:
-                    if my == ry and rx1 <= mx <= rx2:
-                        if rkind == "channel":
-                            self.active_channel = rval
-                            self.follow = True
-                            self.scroll_offset = 0
-                            self.notice = f"switched to #{rval}"
-                        elif rkind == "roster_toggle":
-                            if rval in self.sticky_targets:
-                                self.sticky_targets.remove(rval)
-                            else:
-                                self.sticky_targets.append(rval)
-                            self.notice = (
-                                "to: " + " ".join(f"@{t}" for t in self.sticky_targets)
-                                if self.sticky_targets
-                                else "sticky @targets cleared"
-                            )
-                        elif rkind == "attn_opt":
-                            self._handle_slash(stdscr, rval)
-                        elif rkind == "attn_ok":
-                            self._handle_slash(stdscr, "/ok")
-                        break
+                    self.cursor = max(0, self.cursor - 3)
+                elif bstate & getattr(curses, "BUTTON5_PRESSED", 0):
+                    self.cursor = min(max(0, len(rows) - 1), self.cursor + 3)
                 continue
             if ch in (9, curses.KEY_RIGHT, ord("l")):
                 self.tab_idx = (self.tab_idx + 1) % len(self.TABS)
@@ -2106,27 +2493,13 @@ class EditViewerTUI:
                 self.store.update_delivery(cur["id"], "cancelled", inc_attempt=False, last_error="cancelled in viewer")
                 self.status_msg = f"cancelled d#{cur['id']}"
 
-    @staticmethod
-    def _parse_ask_choices(msg: dict[str, Any]) -> list[str]:
-        if msg.get("kind") != "ask":
-            return []
-        m = re.search(r"\[choices:\s*([^\]]+)\]", msg.get("body") or "")
-        if not m:
-            return ["yes", "no"]
-        return [c.strip() for c in m.group(1).split("|") if c.strip()]
-
-    def _latest_attention(self, messages: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-        for m in reversed(messages):
-            if m["id"] <= self.dismissed_attention_id:
-                break
-            mentions = json.loads(m.get("mentions_json") or "[]")
-            if m.get("kind") == "ask" or any(t.lower() in get_human_handles() for t in mentions):
-                return m
-        return None
-
     def _draw(self, win: curses.window, h: int, w: int, rows: list[dict[str, Any]]) -> None:
+        t_acc = self.theme.get("accent", 0)
+        t_dim = self.theme.get("dim", 0)
+        t_sel = self.theme.get("sel", 0)
+        t_norm = self.theme.get("normal", 0)
         if h < 4 or w < 12:
-            safe_add(win, 0, 0, f"db:{self.TABS[self.tab_idx]}({len(rows)})", self.theme["accent"])
+            safe_add(win, 0, 0, f"db:{self.TABS[self.tab_idx]}({len(rows)})", t_acc)
             return
 
         # Header + tabs
@@ -2137,8 +2510,8 @@ class EditViewerTUI:
         hdr = f"SQLite Edit  {' '.join(tab_parts)}"
         if self.filter_text:
             hdr += f"  /{self.filter_text}"
-        safe_add(win, 0, 1, hdr, self.theme["accent"])
-        safe_add(win, 1, 0, "─" * w, self.theme["dim"])
+        safe_add(win, 0, 1, hdr, t_acc)
+        safe_add(win, 1, 0, "─" * w, t_dim)
 
         detail_h = 4 if h >= 14 else 0
         list_top = 2
@@ -2153,7 +2526,7 @@ class EditViewerTUI:
         visible = rows[self.scroll : self.scroll + list_h]
         for i, row in enumerate(visible):
             abs_i = self.scroll + i
-            attr = self.theme["sel"] if abs_i == self.cursor else self.theme["normal"]
+            attr = t_sel if abs_i == self.cursor else t_norm
             line = self._format_row(row)
             if abs_i == self.cursor:
                 line = line.ljust(max(0, w - 2))
@@ -2161,14 +2534,14 @@ class EditViewerTUI:
 
         if detail_h > 0 and rows:
             dy = list_top + list_h
-            safe_add(win, dy, 0, "─" * w, self.theme["dim"])
+            safe_add(win, dy, 0, "─" * w, t_dim)
             detail_json = json.dumps(rows[self.cursor], ensure_ascii=False, default=str)
             for k in range(detail_h - 1):
                 chunk = detail_json[k * max(1, w - 2) : (k + 1) * max(1, w - 2)]
-                safe_add(win, dy + 1 + k, 1, chunk, self.theme["dim"])
+                safe_add(win, dy + 1 + k, 1, chunk, t_dim)
 
         footer = self.status_msg or "Tab/1-3 switch · ↑↓ nav · / filter · e edit · d del · r retry · x cancel · q back"
-        safe_add(win, footer_y, 1, footer, self.theme["dim"])
+        safe_add(win, footer_y, 1, footer, t_dim)
 
 
 # ---------------------------------------------------------------------------
@@ -2183,19 +2556,20 @@ class BoardTUI:
         herdr: HerdrClient,
         theme: dict[str, int],
         scope_label: str,
+        sender: Optional[str] = None,
     ) -> None:
         self.store = store
         self.dispatcher = dispatcher
         self.herdr = herdr
         self.theme = theme
         self.scope_label = scope_label
+        self.sender = sender.strip().lstrip("@") if sender else default_human_handle()
         self.show_roster = True
         self.active_channel = "general"
         self.cursor_pos = 0
         self.sticky_targets: list[str] = []
         self.to_picker_open = False
         self.to_picker_idx = 0
-        self.dismissed_attention_id = 0
         self.last_beeped_id = 0
         self._click_regions: list[tuple[int, int, int, str, str]] = []  # (y, x1, x2, kind, val)
         self.channel_last_seen: dict[str, int] = {}
@@ -2206,6 +2580,8 @@ class BoardTUI:
         self.popup_dismissed = False
         self.notice = ""
         self.overlay_lines: Optional[tuple[str, list[str]]] = None
+        self.overlay_scroll = 0
+        self._in_paste = False
 
     def _popup_items(self, members: list[dict[str, Any]]) -> tuple[str, str, list[tuple[str, str, str]]]:
         """Return (mode, prefix, [(insert_text, label, desc)])."""
@@ -2260,14 +2636,15 @@ class BoardTUI:
             return True
         if cmd == "/sync":
             self.dispatcher.sync_members_with_herdr()
-            self.notice = "synced members with herdr"
+            self.notice = "synced members with pane driver"
             return True
         if cmd == "/board":
             if arg1:
+                is_existing = self.store.board_has_activity(arg1) if hasattr(self.store, "board_has_activity") else True
                 self.store.board_name = arg1
                 self.scroll_offset = 0
                 self.follow = True
-                self.notice = f"switched to board '{arg1}'"
+                self.notice = f"switched to board '{arg1}'" if is_existing else f"switched to new board '{arg1}'"
             else:
                 self.notice = f"current board: {self.store.board_name}"
             return True
@@ -2278,6 +2655,7 @@ class BoardTUI:
             rows = self.store.list_deliveries(include_all=False)
             lines = [f"d#{r['id']} m#{r['message_id']} -> @{r['target_name']} [{r['status']}] {r.get('last_error') or ''}" for r in rows]
             self.overlay_lines = ("DELIVERY QUEUE", lines or ["(queue empty)"])
+            self.overlay_scroll = 0
             return True
         if cmd == "/focus":
             if not arg1:
@@ -2291,7 +2669,7 @@ class BoardTUI:
                 self.notice = "usage: /compact <target|all|self> [message]"
                 return True
             msg_text = " ".join(parts[2:]).strip()
-            sender = resolve_caller_sender(self.store, None)
+            sender = self.sender
             _, outcomes = execute_compact(
                 self.store,
                 self.dispatcher,
@@ -2313,23 +2691,25 @@ class BoardTUI:
                 return True
             ok, out = self.herdr.agent_read(arg1.lstrip("@"), lines=30)
             self.overlay_lines = (f"PEEK @{arg1.lstrip('@')}", (out.splitlines() if ok else [f"error: {out}"]))
+            self.overlay_scroll = 0
             return True
         if cmd == "/spawn":
             if not arg1:
                 self.notice = "usage: /spawn <name> [kind]"
                 return True
             if not self.herdr.enabled:
-                self.notice = "spawn requires HERDR_ENV=1"
+                self.notice = "spawn requires an active pane driver (herdr or tmux)"
                 return True
+            spawn_name = sanitize_handle(arg1)
             kind = parts[2] if len(parts) > 2 else os.environ.get("BOARD_DEFAULT_AGENT", "agent")
             ok_s, pane_id, err_s = self.herdr.pane_split("right", 0.5, str(Path.cwd()), focus=False)
             if not ok_s:
                 self.notice = f"split failed: {err_s}"
                 return True
-            ok_a, err_a = self.herdr.agent_start(arg1, kind, pane_id)
+            ok_a, err_a = self.herdr.agent_start(spawn_name, kind, pane_id)
             if ok_a:
-                self.store.register_member(arg1, pane_id=pane_id, agent_kind=kind, herdr_name=arg1, cwd=str(Path.cwd()), status="idle")
-                self.notice = f"spawned @{arg1} ({kind}) in {pane_id}"
+                self.store.register_member(spawn_name, pane_id=pane_id, agent_kind=kind, herdr_name=spawn_name, cwd=str(Path.cwd()), status="idle")
+                self.notice = f"spawned @{spawn_name} ({kind}) in {pane_id}"
             else:
                 self.notice = f"agent start failed: {err_a}"
             return True
@@ -2338,12 +2718,16 @@ class BoardTUI:
                 "BOARD HELP",
                 [
                     "Enter: post message / run slash cmd",
+                    "Ctrl-J: insert newline in message",
                     "Tab: autocomplete /command or @mention",
-                    "Ctrl-R: toggle roster sidebar",
-                    "↑/↓ / PgUp/PgDn: scroll history (or popup)",
+                    "1-9 / y / n (empty input): quick-answer pending ask",
+                    "Alt+1..9: switch channel · Ctrl-T: sticky @target",
+                    "Ctrl-R: toggle roster · Esc: clear/close · Ctrl-Q: quit",
+                    "↑/↓ / PgUp/PgDn: scroll history (or popup/overlay)",
                     *[f"  {c:<10} {d}" for c, d in SLASH_COMMANDS],
                 ],
             )
+            self.overlay_scroll = 0
             return True
         if cmd in ("/ch", "/channel"):
             if not arg1:
@@ -2362,36 +2746,50 @@ class BoardTUI:
             self.to_picker_idx = 0
             return True
         if cmd in ("/y", "/n", "/r", "/ok") or (len(cmd) == 2 and cmd[0] == "/" and cmd[1].isdigit()):
-            attn = self._latest_attention(self.store.read_messages(limit=50, channel="*"))
+            attns = self._open_attentions()
+            attn = attns[0] if attns else None
             if not attn:
-                self.notice = "no pending @human/@user attention message"
+                self.notice = f"no pending @human/@user attention in #{self.active_channel}"
                 return True
             if cmd == "/ok":
-                self.dismissed_attention_id = max(self.dismissed_attention_id, attn["id"])
+                if hasattr(self.store, "dismiss_attention"):
+                    self.store.dismiss_attention(attn["id"])
                 self.notice = f"dismissed #{attn['id']}"
                 return True
             choices = self._parse_ask_choices(attn)
+            rest = line.strip().split(None, 1)[1] if len(parts) > 1 else ""
             if len(cmd) == 2 and cmd[1].isdigit():
                 idx = int(cmd[1]) - 1
                 reply_body = choices[idx] if 0 <= idx < len(choices) else cmd[1]
             else:
                 reply_body = "yes" if cmd == "/y" else ("no" if cmd == "/n" else (rest or "ack"))
-            sender = resolve_caller_sender(self.store, None)
             msg = self.store.post_message(
-                sender=sender,
+                sender=self.sender,
                 body=f"@{attn['sender']} {reply_body}",
+                kind="hitl_reply",
                 reply_to=attn["id"],
-                channel=attn.get("channel") or "general",
+                channel=attn.get("channel") or self.active_channel,
             )
             self.dispatcher.dispatch_message(msg)
-            self.dismissed_attention_id = max(self.dismissed_attention_id, attn["id"])
             self.notice = f"replied #{msg['id']} -> #{attn['id']}"
             return True
         self.notice = f"unknown command: {cmd}"
         return True
 
     def run(self, stdscr: curses.window) -> None:
-        stdscr.nodelay(True)
+        try:
+            curses.set_escdelay(25)
+        except Exception:
+            pass
+        try:
+            curses.nonl()
+        except Exception:
+            pass
+        try:
+            curses.raw()
+        except Exception:
+            pass
+        stdscr.timeout(250)
         stdscr.keypad(True)
         try:
             curses.curs_set(1)
@@ -2401,228 +2799,341 @@ class BoardTUI:
             curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
         except curses.error:
             pass
+        if sys.stdout.isatty():
+            try:
+                sys.stdout.write("\x1b[?2004h")
+                sys.stdout.flush()
+            except OSError:
+                pass
 
         last_sync = 0.0
-        while True:
-            now = time.monotonic()
-            if self.herdr.enabled and (now - last_sync) >= 3.0:
-                self.dispatcher.sync_members_with_herdr()
-                last_sync = now
+        last_ver = -1
+        last_board = ""
+        last_channel = ""
+        dirty = True
+        members: list[dict[str, Any]] = []
+        messages: list[dict[str, Any]] = []
+        pending: list[dict[str, Any]] = []
+        max_scroll = 0
 
-            members = self.store.list_members()
-            messages = self.store.read_messages(limit=300, channel=self.active_channel)
-            pending = self.store.list_deliveries(include_all=False)
+        try:
+            while True:
+                now = time.monotonic()
+                if self.herdr.enabled and (now - last_sync) >= 3.0:
+                    self.dispatcher.sync_members_with_herdr()
+                    last_sync = now
+                    dirty = True
 
-            stdscr.erase()
-            h, w = stdscr.getmaxyx()
-            try:
-                curses.curs_set(0 if (self.overlay_lines is not None or h < 6 or w < 12) else 1)
-            except curses.error:
-                pass
-            max_scroll = self._draw(stdscr, h, w, members, messages, pending)
-            stdscr.refresh()
+                cur_ver = self.store.data_version() if hasattr(self.store, "data_version") else -1
+                if (
+                    dirty
+                    or cur_ver != last_ver
+                    or self.store.board_name != last_board
+                    or self.active_channel != last_channel
+                ):
+                    members = self.store.list_members()
+                    messages = self.store.read_messages(limit=300, channel=self.active_channel)
+                    pending = self.store.list_deliveries(include_all=False)
+                    last_ver = cur_ver
+                    last_board = self.store.board_name
+                    last_channel = self.active_channel
 
-            ch = read_key(stdscr)
-            if ch == -1:
-                time.sleep(0.04)
-                continue
-            if ch == curses.KEY_RESIZE:
-                continue
-            if ch == curses.KEY_MOUSE:
-                try:
-                    _, mx, my, _, bstate = curses.getmouse()
-                except curses.error:
+                    stdscr.erase()
+                    h, w = stdscr.getmaxyx()
+                    try:
+                        curses.curs_set(0 if (self.overlay_lines is not None or h < 6 or w < 12) else 1)
+                    except curses.error:
+                        pass
+                    max_scroll = self._draw(stdscr, h, w, members, messages, pending)
+                    stdscr.refresh()
+                    dirty = False
+
+                ch = read_key(stdscr)
+                if ch == -1:
                     continue
-                if bstate & getattr(curses, "BUTTON4_PRESSED", 0):
-                    self.follow = False
-                    self.scroll_offset = min(max_scroll, self.scroll_offset + 3)
+                dirty = True
+                h, w = stdscr.getmaxyx()
+                if ch == curses.KEY_RESIZE:
                     continue
-                if bstate & getattr(curses, "BUTTON5_PRESSED", 0):
-                    self.scroll_offset = max(0, self.scroll_offset - 3)
-                    if self.scroll_offset == 0:
-                        self.follow = True
+                if ch == curses.KEY_MOUSE:
+                    try:
+                        _, mx, my, _, bstate = curses.getmouse()
+                    except curses.error:
+                        continue
+                    if bstate & getattr(curses, "BUTTON4_PRESSED", 0):
+                        self.follow = False
+                        self.scroll_offset = min(max_scroll, self.scroll_offset + 3)
+                        continue
+                    if bstate & getattr(curses, "BUTTON5_PRESSED", 0):
+                        self.scroll_offset = max(0, self.scroll_offset - 3)
+                        if self.scroll_offset == 0:
+                            self.follow = True
+                        continue
+                    for ry, rx1, rx2, rkind, rval in self._click_regions:
+                        if my == ry and rx1 <= mx <= rx2:
+                            if rkind == "channel":
+                                self.active_channel = rval
+                                self.follow = True
+                                self.scroll_offset = 0
+                                self.notice = f"switched to #{rval}"
+                            elif rkind == "roster_toggle":
+                                if rval in self.sticky_targets:
+                                    self.sticky_targets.remove(rval)
+                                else:
+                                    self.sticky_targets.append(rval)
+                                self.notice = (
+                                    "to: " + " ".join(f"@{t}" for t in self.sticky_targets)
+                                    if self.sticky_targets
+                                    else "sticky @targets cleared"
+                                )
+                            elif rkind == "attn_opt":
+                                self._handle_slash(stdscr, rval)
+                            elif rkind == "attn_ok":
+                                self._handle_slash(stdscr, "/ok")
+                            elif rkind == "open_queue":
+                                self._handle_slash(stdscr, "/queue")
+                            break
                     continue
-                for ry, rx1, rx2, rkind, rval in self._click_regions:
-                    if my == ry and rx1 <= mx <= rx2:
-                        if rkind == "channel":
-                            self.active_channel = rval
+
+                if self.to_picker_open:
+                    m_names = [m["name"] for m in members]
+                    if ch in ("\x1b", 27, "\n", "\r", 10, 13, "\x14", 20):
+                        self.to_picker_open = False
+                    elif ch == curses.KEY_UP and m_names:
+                        self.to_picker_idx = (self.to_picker_idx - 1) % len(m_names)
+                    elif ch == curses.KEY_DOWN and m_names:
+                        self.to_picker_idx = (self.to_picker_idx + 1) % len(m_names)
+                    elif ch in (" ", ord(" ")) and m_names:
+                        name = m_names[self.to_picker_idx % len(m_names)]
+                        if name in self.sticky_targets:
+                            self.sticky_targets.remove(name)
+                        else:
+                            self.sticky_targets.append(name)
+                    elif ch in ("c", "C", ord("c"), ord("C")):
+                        self.sticky_targets.clear()
+                    continue
+
+                if self.overlay_lines is not None:
+                    _, olines = self.overlay_lines
+                    inner_h = max(1, min(h - 4, max(5, len(olines) + 3)) - 2)
+                    max_ov_scroll = max(0, len(olines) - inner_h)
+                    if ch in ("\x1b", 27, "q", "Q", "\n", "\r", 10, 13):
+                        self.overlay_lines = None
+                        self.overlay_scroll = 0
+                    elif ch in (curses.KEY_DOWN, "j", ord("j")):
+                        self.overlay_scroll = min(max_ov_scroll, self.overlay_scroll + 1)
+                    elif ch in (curses.KEY_UP, "k", ord("k")):
+                        self.overlay_scroll = max(0, self.overlay_scroll - 1)
+                    elif ch == curses.KEY_NPAGE:
+                        self.overlay_scroll = min(max_ov_scroll, self.overlay_scroll + inner_h)
+                    elif ch == curses.KEY_PPAGE:
+                        self.overlay_scroll = max(0, self.overlay_scroll - inner_h)
+                    continue
+
+                if ch in ("\x03", 3, "\x11", 17):  # Ctrl-C / Ctrl-Q
+                    return
+
+                mode, prefix, items = self._popup_items(members)
+                if ch in ("\x1b", 27):
+                    stdscr.timeout(0)
+                    nxt = read_key(stdscr)
+                    if nxt == "[" or nxt == ord("["):
+                        seq: list[str] = []
+                        for _ in range(16):
+                            c2 = read_key(stdscr)
+                            if c2 == -1:
+                                break
+                            c2s = chr(c2) if isinstance(c2, int) else str(c2)
+                            seq.append(c2s)
+                            if c2s.isalpha() or c2s == "~":
+                                break
+                        stdscr.timeout(250)
+                        seq_s = "".join(seq)
+                        if seq_s == "200~":
+                            self._in_paste = True
+                            continue
+                        if seq_s == "201~":
+                            self._in_paste = False
+                            continue
+                        continue
+                    stdscr.timeout(250)
+                    if isinstance(nxt, str) and nxt.isdigit() and nxt != "0":
+                        idx = int(nxt) - 1
+                        chans = self.store.list_channels()
+                        if 0 <= idx < len(chans):
+                            self.active_channel = chans[idx]["name"]
                             self.follow = True
                             self.scroll_offset = 0
-                            self.notice = f"switched to #{rval}"
-                        elif rkind == "roster_toggle":
-                            if rval in self.sticky_targets:
-                                self.sticky_targets.remove(rval)
-                            else:
-                                self.sticky_targets.append(rval)
-                            self.notice = (
-                                "to: " + " ".join(f"@{t}" for t in self.sticky_targets)
-                                if self.sticky_targets
-                                else "sticky @targets cleared"
-                            )
-                        elif rkind == "attn_opt":
-                            self._handle_slash(stdscr, rval)
-                        elif rkind == "attn_ok":
-                            self._handle_slash(stdscr, "/ok")
-                        break
-                continue
-
-            if self.to_picker_open:
-                m_names = [m["name"] for m in members]
-                if ch in ("\x1b", 27, "\n", "\r", 10, 13, "\x14", 20):
-                    self.to_picker_open = False
-                elif ch == curses.KEY_UP and m_names:
-                    self.to_picker_idx = (self.to_picker_idx - 1) % len(m_names)
-                elif ch == curses.KEY_DOWN and m_names:
-                    self.to_picker_idx = (self.to_picker_idx + 1) % len(m_names)
-                elif ch in (" ", ord(" ")) and m_names:
-                    name = m_names[self.to_picker_idx % len(m_names)]
-                    if name in self.sticky_targets:
-                        self.sticky_targets.remove(name)
-                    else:
-                        self.sticky_targets.append(name)
-                elif ch in ("c", "C", ord("c"), ord("C")):
-                    self.sticky_targets.clear()
-                continue
-
-            if self.overlay_lines is not None:
-                if ch in ("\x1b", 27, "q", "Q", "\n", "\r", 10, 13):
-                    self.overlay_lines = None
-                continue
-
-            mode, prefix, items = self._popup_items(members)
-            if ch in ("\x1b", 27):
-                nxt = read_key(stdscr)
-                if isinstance(nxt, str) and nxt.isdigit() and nxt != "0":
-                    idx = int(nxt) - 1
-                    chans = self.store.list_channels()
-                    if 0 <= idx < len(chans):
-                        self.active_channel = chans[idx]["name"]
-                        self.follow = True
-                        self.scroll_offset = 0
-                        self.notice = f"switched to #{self.active_channel}"
+                            self.notice = f"switched to #{self.active_channel}"
+                        continue
+                    if items:
+                        self.popup_dismissed = True
+                    elif self.input_buf:
+                        self.input_buf.clear()
+                        self.cursor_pos = 0
+                    elif self.sticky_targets:
+                        self.sticky_targets.clear()
+                        self.notice = "sticky @targets cleared"
                     continue
-                if items:
-                    self.popup_dismissed = True
-                elif not self.input_buf:
-                    return
-                else:
-                    self.input_buf.clear()
-                    self.cursor_pos = 0
-                continue
-            if ch == "\x12" or ch == 18:  # Ctrl-R
-                self.show_roster = not self.show_roster
-                continue
-            if ch == "\x14" or ch == 20:  # Ctrl-T
-                self.to_picker_open = True
-                self.to_picker_idx = 0
-                continue
-            if ch == "\t" or ch == 9:
-                if items:
-                    idx = self.popup_idx % len(items)
-                    self._apply_autocomplete(mode, prefix, items[idx][0])
-                continue
-            if ch in (curses.KEY_UP, 16):  # Up / Ctrl-P
-                if items:
-                    self.popup_idx = (self.popup_idx - 1) % len(items)
-                else:
+                if ch == "\x12" or ch == 18:  # Ctrl-R
+                    self.show_roster = not self.show_roster
+                    continue
+                if ch == "\x14" or ch == 20:  # Ctrl-T
+                    self.to_picker_open = True
+                    self.to_picker_idx = 0
+                    continue
+                if ch == "\t" or ch == 9:
+                    if items:
+                        idx = self.popup_idx % len(items)
+                        self._apply_autocomplete(mode, prefix, items[idx][0])
+                    continue
+                if ch in (curses.KEY_UP, 16):  # Up / Ctrl-P
+                    if items:
+                        self.popup_idx = (self.popup_idx - 1) % len(items)
+                    else:
+                        self.follow = False
+                        self.scroll_offset = min(max_scroll, self.scroll_offset + 1)
+                    continue
+                if ch in (curses.KEY_DOWN, 14):  # Down / Ctrl-N
+                    if items:
+                        self.popup_idx = (self.popup_idx + 1) % len(items)
+                    else:
+                        self.scroll_offset = max(0, self.scroll_offset - 1)
+                        if self.scroll_offset == 0:
+                            self.follow = True
+                    continue
+                if ch == curses.KEY_PPAGE:
                     self.follow = False
-                    self.scroll_offset = min(max_scroll, self.scroll_offset + 1)
-                continue
-            if ch in (curses.KEY_DOWN, 14):  # Down / Ctrl-N
-                if items:
-                    self.popup_idx = (self.popup_idx + 1) % len(items)
-                else:
-                    self.scroll_offset = max(0, self.scroll_offset - 1)
+                    self.scroll_offset = min(max_scroll, self.scroll_offset + max(1, h - 6))
+                    continue
+                if ch == curses.KEY_NPAGE:
+                    self.scroll_offset = max(0, self.scroll_offset - max(1, h - 6))
                     if self.scroll_offset == 0:
                         self.follow = True
-                continue
-            if ch == curses.KEY_PPAGE:
-                self.follow = False
-                self.scroll_offset = min(max_scroll, self.scroll_offset + max(1, h - 6))
-                continue
-            if ch == curses.KEY_NPAGE:
-                self.scroll_offset = max(0, self.scroll_offset - max(1, h - 6))
-                if self.scroll_offset == 0:
-                    self.follow = True
-                continue
-            if ch in ("\n", "\r", 10, 13, curses.KEY_ENTER):
-                line = "".join(self.input_buf).strip()
-                self.input_buf.clear()
-                self.cursor_pos = 0
-                self.popup_dismissed = False
-                self.popup_idx = 0
-                if not line:
                     continue
-                if line.startswith("/"):
-                    if not self._handle_slash(stdscr, line):
-                        return
-                else:
-                    if self.sticky_targets:
-                        pfx_tags = [f"@{t}" for t in self.sticky_targets if f"@{t}" not in line]
-                        if pfx_tags:
-                            line = " ".join(pfx_tags) + " " + line
-                    sender = resolve_caller_sender(self.store, None)
-                    msg = self.store.post_message(sender=sender, body=line, channel=self.active_channel)
-                    deliveries = self.dispatcher.dispatch_message(msg)
-                    self.follow = True
-                    self.scroll_offset = 0
-                    if deliveries:
-                        summary = ", ".join(f"@{d['target_name']}:{d['status']}" for d in deliveries)
-                        self.notice = f"posted #{msg['id']} ({summary})"
+                if ch in ("\n", 10) or (self._in_paste and ch in ("\r", 13, curses.KEY_ENTER)):
+                    # Ctrl-J (LF) or newline inside bracketed paste -> insert newline
+                    self.input_buf.insert(self.cursor_pos, "\n")
+                    self.cursor_pos += 1
+                    self.popup_dismissed = False
+                    self.popup_idx = 0
+                    continue
+                if ch in ("\r", 13, curses.KEY_ENTER):
+                    line = "".join(self.input_buf).strip()
+                    self.input_buf.clear()
+                    self.cursor_pos = 0
+                    self.popup_dismissed = False
+                    self.popup_idx = 0
+                    if not line:
+                        continue
+                    if line.startswith("/"):
+                        if not self._handle_slash(stdscr, line):
+                            return
                     else:
-                        self.notice = f"posted #{msg['id']}"
-                continue
-            if ch == curses.KEY_LEFT:
-                self.cursor_pos = max(0, self.cursor_pos - 1)
-                continue
-            if ch == curses.KEY_RIGHT:
-                self.cursor_pos = min(len(self.input_buf), self.cursor_pos + 1)
-                continue
-            if ch in (curses.KEY_HOME, 1, "\x01"):
-                self.cursor_pos = 0
-                continue
-            if ch in (curses.KEY_END, 5, "\x05"):
-                self.cursor_pos = len(self.input_buf)
-                continue
-            if ch == curses.KEY_DC:
-                if self.cursor_pos < len(self.input_buf):
-                    del self.input_buf[self.cursor_pos]
-                continue
-            if ch in (curses.KEY_BACKSPACE, "\b", "\x7f", 127, 8):
-                if self.cursor_pos > 0:
-                    del self.input_buf[self.cursor_pos - 1]
-                    self.cursor_pos -= 1
-                self.popup_dismissed = False
-                self.popup_idx = 0
-                continue
-            if isinstance(ch, str) and ch.isprintable():
-                self.input_buf.insert(self.cursor_pos, ch)
-                self.cursor_pos += 1
-                self.popup_dismissed = False
-                self.popup_idx = 0
-            elif isinstance(ch, int) and 32 <= ch < 127:
-                self.input_buf.insert(self.cursor_pos, chr(ch))
-                self.cursor_pos += 1
-                self.popup_dismissed = False
-                self.popup_idx = 0
+                        if self.sticky_targets:
+                            pfx_tags = [f"@{t}" for t in self.sticky_targets if f"@{t}" not in line]
+                            if pfx_tags:
+                                line = " ".join(pfx_tags) + " " + line
+                        msg = self.store.post_message(sender=self.sender, body=line, channel=self.active_channel)
+                        deliveries = self.dispatcher.dispatch_message(msg)
+                        self.follow = True
+                        self.scroll_offset = 0
+                        if deliveries:
+                            summary = ", ".join(f"@{d['target_name']}:{d['status']}" for d in deliveries)
+                            self.notice = f"posted #{msg['id']} ({summary})"
+                        else:
+                            self.notice = f"posted #{msg['id']}"
+                    continue
+                if ch == curses.KEY_LEFT:
+                    self.cursor_pos = max(0, self.cursor_pos - 1)
+                    continue
+                if ch == curses.KEY_RIGHT:
+                    self.cursor_pos = min(len(self.input_buf), self.cursor_pos + 1)
+                    continue
+                if ch in (curses.KEY_HOME, 1, "\x01"):
+                    self.cursor_pos = 0
+                    continue
+                if ch in (curses.KEY_END, 5, "\x05"):
+                    self.cursor_pos = len(self.input_buf)
+                    continue
+                if ch == curses.KEY_DC:
+                    if self.cursor_pos < len(self.input_buf):
+                        del self.input_buf[self.cursor_pos]
+                    continue
+                if ch in (curses.KEY_BACKSPACE, "\b", "\x7f", 127, 8):
+                    if self.cursor_pos > 0:
+                        del self.input_buf[self.cursor_pos - 1]
+                        self.cursor_pos -= 1
+                    self.popup_dismissed = False
+                    self.popup_idx = 0
+                    continue
+
+                # Single-key quick answers (1-9, y, n) when input is empty and an ask is pending
+                ch_str = chr(ch) if isinstance(ch, int) and 32 <= ch < 127 else (ch if isinstance(ch, str) else "")
+                if not self.input_buf and not self._in_paste and ch_str and ch_str in "123456789yYnN":
+                    attns = self._open_attentions()
+                    if attns:
+                        choices = self._parse_ask_choices(attns[0])
+                        if ch_str.isdigit():
+                            c_idx = int(ch_str) - 1
+                            if 0 <= c_idx < len(choices):
+                                self._handle_slash(stdscr, f"/{ch_str}")
+                                self.notice = f"Answered: {choices[c_idx]} ✓"
+                                continue
+                        elif ch_str.lower() in ("y", "n"):
+                            val = "yes" if ch_str.lower() == "y" else "no"
+                            self._handle_slash(stdscr, f"/{ch_str.lower()}")
+                            self.notice = f"Answered: {val} ✓"
+                            continue
+
+                if isinstance(ch, str) and ch.isprintable():
+                    self.input_buf.insert(self.cursor_pos, ch)
+                    self.cursor_pos += 1
+                    self.popup_dismissed = False
+                    self.popup_idx = 0
+                elif isinstance(ch, int) and 32 <= ch < 127:
+                    self.input_buf.insert(self.cursor_pos, chr(ch))
+                    self.cursor_pos += 1
+                    self.popup_dismissed = False
+                    self.popup_idx = 0
+        finally:
+            if sys.stdout.isatty():
+                try:
+                    sys.stdout.write("\x1b[?2004l")
+                    sys.stdout.flush()
+                except OSError:
+                    pass
+            try:
+                curses.noraw()
+                curses.cbreak()
+                curses.nl()
+            except Exception:
+                pass
+            stdscr.timeout(-1)
 
     @staticmethod
     def _parse_ask_choices(msg: dict[str, Any]) -> list[str]:
         if msg.get("kind") != "ask":
             return []
+        raw_meta = msg.get("meta_json")
+        if raw_meta:
+            try:
+                meta = json.loads(raw_meta)
+                if isinstance(meta, dict) and isinstance(meta.get("choices"), list):
+                    parsed = [str(c).strip() for c in meta["choices"] if str(c).strip()]
+                    if parsed:
+                        return parsed
+            except (ValueError, TypeError):
+                pass
         m = re.search(r"\[choices:\s*([^\]]+)\]", msg.get("body") or "")
         if not m:
             return ["yes", "no"]
         return [c.strip() for c in m.group(1).split("|") if c.strip()]
 
-    def _latest_attention(self, messages: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-        for m in reversed(messages):
-            if m["id"] <= self.dismissed_attention_id:
-                break
-            mentions = json.loads(m.get("mentions_json") or "[]")
-            if m.get("kind") == "ask" or any(t.lower() in get_human_handles() for t in mentions):
-                return m
-        return None
+    def _open_attentions(self) -> list[dict[str, Any]]:
+        if hasattr(self.store, "list_open_attentions"):
+            return self.store.list_open_attentions(channel=self.active_channel)
+        return []
 
     def _draw(
         self,
@@ -2636,6 +3147,8 @@ class BoardTUI:
         if h < 4 or w < 12:
             safe_add(win, 0, 0, f"board:{self.store.board_name} ({len(messages)})", self.theme["accent"])
             return 0
+
+        self._click_regions.clear()
 
         # Header
         idle_n = sum(1 for m in members if m["status"] in ("idle", "done"))
@@ -2653,16 +3166,23 @@ class BoardTUI:
         right_h = f"●{idle_n} ◐{work_n} ▲{blk_n} · q:{len(pending)}"
         safe_add(win, 0, 1, left_h, self.theme["accent"])
         if w > len(left_h) + len(right_h) + 3:
-            safe_add(win, 0, w - len(right_h) - 1, right_h, self.theme["dim"])
+            rx = w - len(right_h) - 1
+            safe_add(win, 0, rx, right_h, self.theme["dim"])
+            qx = rx + right_h.index("q:")
+            self._click_regions.append((0, qx, w - 2, "open_queue", ""))
         safe_add(win, 1, 0, "─" * w, self.theme["dim"])
 
-        # Compute wrapped input lines first so input box can auto-grow
+        # Compute wrapped input lines (supporting \n) so input box can auto-grow
         wrap_w = max(8, w - 4)
         raw_input = "".join(self.input_buf)
-        if not raw_input:
+        input_lines: list[str] = []
+        for logical in raw_input.split("\n"):
+            if not logical:
+                input_lines.append("")
+            else:
+                input_lines.extend(logical[i : i + wrap_w] for i in range(0, len(logical), wrap_w))
+        if not input_lines:
             input_lines = [""]
-        else:
-            input_lines = [raw_input[i : i + wrap_w] for i in range(0, len(raw_input), wrap_w)]
         max_input_h = max(1, min(6, h // 3))
         vis_input = input_lines[-max_input_h:]
         input_h = len(vis_input)
@@ -2674,8 +3194,9 @@ class BoardTUI:
         sidebar_w = 28 if (self.show_roster and w >= 90) else 0
         chat_w = w - sidebar_w - (1 if sidebar_w else 0)
 
-        # Pinned @human / @user attention banner
-        attn = self._latest_attention(messages)
+        # Pinned @human / @user attention banner (unified channel-aware queue)
+        attns = self._open_attentions()
+        attn = attns[0] if attns else None
         if attn is not None and body_h >= 4:
             if attn["id"] > self.last_beeped_id:
                 self.last_beeped_id = attn["id"]
@@ -2683,10 +3204,35 @@ class BoardTUI:
                     curses.beep()
                 except curses.error:
                     pass
-            banner = f" ! #{attn['id']} @{attn['sender']}: {attn['body']}  [/y /n /r] "
-            safe_add(win, body_top, 0, banner[: chat_w].ljust(chat_w), self.theme["sel"])
-            body_top += 1
-            body_h = max(1, status_y - body_top)
+            if sidebar_w > 0:
+                q_tag = f" [1/{len(attns)}]" if len(attns) > 1 else ""
+                banner = f" ! #{attn['id']}{q_tag} @{attn['sender']}: {attn['body']}  [/y /n /r] "
+                safe_add(win, body_top, 0, banner[: chat_w].ljust(chat_w), self.theme["sel"])
+                body_top += 1
+                body_h = max(1, status_y - body_top)
+            elif body_h >= 6:
+                # Narrow-dock inline ATTENTION card above status/input
+                inline_top = status_y - 2
+                q_tag = f" (1 of {len(attns)})" if len(attns) > 1 else ""
+                hdr_line = f" ! #{attn['id']}{q_tag} @{attn['sender']}: {attn['body'].replace(chr(10), ' ')}"
+                safe_add(win, inline_top, 0, hdr_line[:w].ljust(w), self.theme["sel"])
+                choices = self._parse_ask_choices(attn)
+                btn_y = inline_top + 1
+                safe_add(win, btn_y, 0, " " * max(0, w - 1), self.theme["normal"])
+                cx = 1
+                if choices:
+                    for ci, opt in enumerate(choices[:6], start=1):
+                        btn = f"[{ci}]{opt[:10]}"
+                        if cx + len(btn) >= w - 1:
+                            break
+                        safe_add(win, btn_y, cx, btn, self.theme["ok"] if ci == 1 else self.theme["accent"])
+                        self._click_regions.append((btn_y, cx, cx + len(btn) - 1, "attn_opt", f"/{ci}"))
+                        cx += len(btn) + 1
+                else:
+                    safe_add(win, btn_y, cx, "[ok]", self.theme["ok"])
+                    self._click_regions.append((btn_y, cx, cx + 3, "attn_ok", ""))
+                    safe_add(win, btn_y, cx + 5, "(/r reply)", self.theme["dim"])
+                body_h = max(1, inline_top - body_top)
 
         # Render wrapped/colored message spans with visual separation
         name_palette = self.theme.get("names") or [self.theme["accent"]]
@@ -2709,11 +3255,11 @@ class BoardTUI:
             sev_attr = (
                 self.theme["err"] if sev == "alert" else self.theme["warn"] if sev == "warn" else self.theme["accent"]
             )
-            head_len = len(meta) + len(sender_s) + len(re_s) + len(sev_s) + len(colon)
-            body = m["body"]
+            head_len = str_width(meta) + str_width(sender_s) + str_width(re_s) + str_width(sev_s) + str_width(colon)
+            body_lines = (m["body"] or "").split("\n")
             first_avail = max(4, chunk_w - head_len)
-            first_part = body[:first_avail]
-            rest = body[first_avail:]
+            first_wrapped = wrap_line_by_width(body_lines[0], first_avail)
+            first_part = first_wrapped[0] if first_wrapped else ""
             row0: list[tuple[str, int]] = [
                 (meta, self.theme["dim"]),
                 (sender_s, _sender_attr(m["sender"])),
@@ -2726,14 +3272,18 @@ class BoardTUI:
             row0.append((first_part, self.theme["normal"]))
             rendered.append(row0)
             cont_w = max(6, chunk_w - 2)
-            for i in range(0, len(rest), cont_w):
-                rendered.append([("  " + rest[i : i + cont_w], self.theme["normal"])])
+            for cont_seg in first_wrapped[1:]:
+                for sub_seg in wrap_line_by_width(cont_seg, cont_w):
+                    rendered.append([("  " + sub_seg, self.theme["normal"])])
+            for extra_line in body_lines[1:]:
+                for sub_seg in wrap_line_by_width(extra_line, cont_w):
+                    rendered.append([("  " + sub_seg, self.theme["normal"])])
             if body_h >= 6 and m_idx < len(messages) - 1:
                 rendered.append([("", self.theme["normal"])])
 
         if not messages:
             welcome_lines = [
-                ("Welcome to board! (#general is empty)", self.theme["accent"]),
+                (f"Welcome to board! (#{self.active_channel} is empty)", self.theme["accent"]),
                 ("", self.theme["normal"]),
                 ("Quickstart commands:", self.theme["dim"]),
                 ("  1. board register <name>", self.theme["normal"]),
@@ -2755,10 +3305,9 @@ class BoardTUI:
                 if not seg_txt:
                     continue
                 safe_add(win, body_top + row_i, cx, seg_txt, seg_attr)
-                cx += len(seg_txt)
+                cx += str_width(seg_txt)
 
         # Roster, Channels & Attention sidebar
-        self._click_regions.clear()
         if sidebar_w > 0:
             sx = chat_w
             for ry in range(body_top, status_y):
@@ -2815,7 +3364,8 @@ class BoardTUI:
                     self._click_regions.append((cy, sx + 2, sx + sidebar_w - 1, "channel", cname))
                 attn_top = ch_top + 2 + min(len(chans), max(0, status_y - ch_top - 1))
                 if attn is not None and attn_top + 2 < status_y:
-                    safe_add(win, attn_top, sx + 2, f"ATTENTION #{attn['id']}", self.theme["err"])
+                    q_hdr = f" ({1}/{len(attns)})" if len(attns) > 1 else ""
+                    safe_add(win, attn_top, sx + 2, f"ATTENTION #{attn['id']}{q_hdr}", self.theme["err"])
                     ay = attn_top + 1
                     aw = max(8, sidebar_w - 3)
                     a_txt = f"@{attn['sender']}: {attn['body']}"
@@ -2861,19 +3411,24 @@ class BoardTUI:
                 safe_add(win, row_y, box_w, "│", self.theme["accent"])
             safe_add(win, top_y + 1 + show_n, 1, "╰" + "─" * (box_w - 2) + "╯", self.theme["accent"])
 
-        # Overlay modal (e.g. /peek, /queue, /help)
+        # Overlay modal (e.g. /peek, /queue, /help) with j/k/PgUp/PgDn scrolling
         if self.overlay_lines is not None and h >= 8 and w >= 24:
             title, olines = self.overlay_lines
             oh = min(h - 4, max(5, len(olines) + 3))
             ow = min(w - 4, 84)
             oy = max(1, (h - oh) // 2)
             ox = max(1, (w - ow) // 2)
+            inner_h = max(1, oh - 2)
+            max_ov_scroll = max(0, len(olines) - inner_h)
+            ov_start = max(0, min(self.overlay_scroll, max_ov_scroll))
             safe_add(win, oy, ox, "╭" + "─" * (ow - 2) + "╮", self.theme["accent"])
-            safe_add(win, oy, ox + 2, f" {title} "[: ow - 4], self.theme["accent"])
-            for r in range(oh - 2):
+            scroll_hint = f" [{ov_start + 1}-{min(len(olines), ov_start + inner_h)}/{len(olines)}]" if max_ov_scroll > 0 else ""
+            safe_add(win, oy, ox + 2, f" {title}{scroll_hint} "[: ow - 4], self.theme["accent"])
+            for r in range(inner_h):
                 safe_add(win, oy + 1 + r, ox, "│" + " " * (ow - 2) + "│", self.theme["accent"])
-                if r < len(olines):
-                    safe_add(win, oy + 1 + r, ox + 2, olines[r][: ow - 4], self.theme["normal"])
+                li = ov_start + r
+                if li < len(olines):
+                    safe_add(win, oy + 1 + r, ox + 2, olines[li][: ow - 4], self.theme["normal"])
             safe_add(win, oy + oh - 1, ox, "╰" + "─" * (ow - 2) + "╯", self.theme["accent"])
 
         # Sticky /to multi-select overlay
@@ -2908,8 +3463,14 @@ class BoardTUI:
             safe_add(win, input_top + li, 1, pfx + line_txt, self.theme["normal"])
         if self.overlay_lines is None and not self.to_picker_open and h >= 6 and w >= 12:
             c_pos = max(0, min(len(raw_input), self.cursor_pos))
-            c_line = c_pos // wrap_w
-            c_col = c_pos % wrap_w
+            prefix_lines: list[str] = []
+            for logical in raw_input[:c_pos].split("\n"):
+                if not logical:
+                    prefix_lines.append("")
+                else:
+                    prefix_lines.extend(logical[i : i + wrap_w] for i in range(0, len(logical), wrap_w))
+            c_line = max(0, len(prefix_lines) - 1)
+            c_col = len(prefix_lines[-1]) if prefix_lines else 0
             hidden_top = max(0, len(input_lines) - max_input_h)
             vis_row = max(0, min(len(vis_input) - 1, c_line - hidden_top))
             cursor_y = input_top + vis_row
@@ -2946,11 +3507,12 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
 
     sub = parser.add_subparsers(dest="subcommand")
 
-    sub.add_parser("ui", help="Launch interactive board TUI")
+    p_ui = sub.add_parser("ui", help="Launch interactive board TUI")
+    p_ui.add_argument("--as", dest="sender", default=None, help="Sender handle (default: first BOARD_HUMAN handle)")
 
     p_dock = sub.add_parser("dock", help="Split terminal pane and launch board TUI")
     p_dock.add_argument("--direction", choices=["right", "down"], default="right")
-    p_dock.add_argument("--ratio", type=float, default=0.32)
+    p_dock.add_argument("--ratio", type=float, default=0.35, help="Split ratio (default: 0.35)")
     focus_grp = p_dock.add_mutually_exclusive_group()
     focus_grp.add_argument("--focus", action="store_true", default=False)
     focus_grp.add_argument("--no-focus", action="store_false", dest="focus")
@@ -2967,15 +3529,16 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
     p_unreg.add_argument("name", nargs="?", default=None)
 
     p_mem = sub.add_parser("members", help="List board members")
-    p_mem.add_argument("--sync", action="store_true", help="Sync live status from herdr agent list")
+    p_mem.add_argument("--sync", action="store_true", help="Sync live status from active pane driver")
     p_mem.add_argument("--json", action="store_true")
 
     p_post = sub.add_parser("post", help="Post a message and dispatch @mentions")
-    p_post.add_argument("message", help="Message body (supports @handle and @all)")
+    p_post.add_argument("message", nargs="?", default=None, help="Message body (supports @handle, @all, or '-' for stdin)")
+    p_post.add_argument("--stdin", action="store_true", help="Read message body from stdin")
     p_post.add_argument("--as", dest="sender", default=None, help="Sender handle")
     p_post.add_argument("--reply", type=int, default=None, help="Message ID being replied to")
     p_post.add_argument("--force", action="store_true", help="Dispatch even if target is working/blocked")
-    p_post.add_argument("--no-dispatch", action="store_true", help="Log only without Herdr dispatch")
+    p_post.add_argument("--no-dispatch", action="store_true", help="Log only without pane dispatch")
     p_post.add_argument("-c", "--channel", default="general", help="Channel name (default: general)")
     p_post.add_argument("--severity", choices=["info", "warn", "alert", "decision"], default="info", help="Message severity")
     p_post.add_argument("--cooldown", default=None, help="Per-channel rate limit (e.g. 60s, 5m)")
@@ -3082,6 +3645,12 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
     p_del = sub.add_parser("delete", help="Delete a message by ID")
     p_del.add_argument("id", type=int)
 
+    p_who = sub.add_parser("whoami", help="Show resolved member, board, DB, and driver")
+    p_who.add_argument("--json", action="store_true")
+
+    p_doc = sub.add_parser("doctor", help="Check pane driver, binaries, DB schema, token, and remote")
+    p_doc.add_argument("--json", action="store_true")
+
     args = parser.parse_args(rest)
     args.local = common_ns.local
     args.board = common_ns.board
@@ -3097,20 +3666,124 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
 # Remote HTTP Server (`board serve`) & Client (`--remote`)
 # ---------------------------------------------------------------------------
 
+class StoreAPI(Protocol):
+    board_name: str
+
+    def close(self) -> None: ...
+    def data_version(self) -> int: ...
+    def sync_state_snapshot(self) -> None: ...
+    def register_member(
+        self,
+        name: str,
+        pane_id: Optional[str] = None,
+        machine: Optional[str] = None,
+        agent_kind: Optional[str] = None,
+        herdr_name: Optional[str] = None,
+        role: Optional[str] = None,
+        cwd: Optional[str] = None,
+        session_id: Optional[str] = None,
+        status: str = "idle",
+    ) -> dict[str, Any]: ...
+    def unregister_member(self, name: str) -> bool: ...
+    def get_member(self, name: str) -> Optional[dict[str, Any]]: ...
+    def find_member_by_pane(self, pane_id: str) -> Optional[dict[str, Any]]: ...
+    def list_members(self, all_boards: bool = False) -> list[dict[str, Any]]: ...
+    def update_member_status(
+        self,
+        name: str,
+        status: str,
+        agent_kind: Optional[str] = None,
+        herdr_name: Optional[str] = None,
+        cwd: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> None: ...
+    def get_last_read(self, name: str, channel: Optional[str] = None) -> int: ...
+    def advance_last_read(self, name: str, msg_id: int, channel: Optional[str] = None) -> None: ...
+    @staticmethod
+    def normalize_channel(name: Optional[str]) -> str: ...
+    def create_channel(self, name: str, description: str = "") -> dict[str, Any]: ...
+    def list_channels(self) -> list[dict[str, Any]]: ...
+    def subscribe_channel(self, channel: str, member_name: str) -> dict[str, Any]: ...
+    def unsubscribe_channel(self, channel: str, member_name: str) -> bool: ...
+    def list_channel_subs(self, channel: str) -> list[str]: ...
+    def post_message(
+        self,
+        sender: str,
+        body: str,
+        kind: str = "post",
+        reply_to: Optional[int] = None,
+        mentions: Optional[list[str]] = None,
+        channel: str = "general",
+        severity: str = "info",
+        meta: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]: ...
+    def dismiss_attention(self, msg_id: int) -> None: ...
+    def list_open_attentions(self, channel: Optional[str] = None) -> list[dict[str, Any]]: ...
+    def board_has_activity(self, board_name: str) -> bool: ...
+    def get_message(self, msg_id: int) -> Optional[dict[str, Any]]: ...
+    def max_message_id(self) -> int: ...
+    def read_messages(
+        self,
+        limit: int = 10,
+        since_id: Optional[int] = None,
+        all_boards: bool = False,
+        channel: Optional[str] = "general",
+    ) -> list[dict[str, Any]]: ...
+    def edit_message(self, msg_id: int, new_body: str) -> Optional[dict[str, Any]]: ...
+    def latest_channel_ts(self, channel: str) -> Optional[float]: ...
+    def prune_messages(
+        self,
+        keep: int = 500,
+        days: Optional[float] = None,
+        older_than_secs: Optional[float] = None,
+        channel: Optional[str] = None,
+        archive_path: Optional[str] = None,
+    ) -> int: ...
+    def delete_message(self, msg_id: int) -> bool: ...
+    def create_delivery(
+        self,
+        message_id: int,
+        target_name: str,
+        status: str = "queued",
+        attempts: int = 0,
+        last_error: Optional[str] = None,
+    ) -> dict[str, Any]: ...
+    def update_delivery(
+        self,
+        delivery_id: int,
+        status: str,
+        inc_attempt: bool = False,
+        last_error: Optional[str] = None,
+    ) -> None: ...
+    def delete_delivery(self, delivery_id: int) -> bool: ...
+    def list_deliveries(self, include_all: bool = False, limit: int = 200) -> list[dict[str, Any]]: ...
+
+
 class RemoteBoardStore:
-    """HTTP client duck-typing BoardStore for `--remote <url>`."""
+    """HTTP client implementing StoreAPI for `--remote <url>`."""
 
     def __init__(self, base_url: str, token: Optional[str] = None, board_name: str = "default") -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.board_name = board_name
 
+    def _with_board_qs(self, path: str) -> str:
+        sep = "&" if "?" in path else "?"
+        return f"{path}{sep}{urllib.parse.urlencode({'board': self.board_name})}"
+
     def _req(self, method: str, path: str, payload: Optional[dict[str, Any]] = None) -> Any:
-        url = self.base_url + path
-        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req_path = self._with_board_qs(path) if method == "GET" else path
+        url = self.base_url + req_path
+        body_payload = dict(payload) if payload is not None else None
+        if body_payload is not None and "board" not in body_payload:
+            body_payload["board"] = self.board_name
+        data = json.dumps(body_payload).encode("utf-8") if body_payload is not None else None
         headers = {"Content-Type": "application/json"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
+        human_key = os.environ.get("BOARD_HUMAN_KEY", "").strip()
+        if human_key:
+            headers["X-Board-Human-Key"] = human_key
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=15.0) as resp:
@@ -3128,8 +3801,15 @@ class RemoteBoardStore:
     def close(self) -> None:
         pass
 
-    def list_members(self) -> list[dict[str, Any]]:
-        return list(self._req("GET", "/v1/members"))
+    def data_version(self) -> int:
+        return int(time.monotonic() * 2)
+
+    def sync_state_snapshot(self) -> None:
+        pass
+
+    def list_members(self, all_boards: bool = False) -> list[dict[str, Any]]:
+        path = "/v1/members?all_boards=1" if all_boards else "/v1/members"
+        return list(self._req("GET", path))
 
     def get_member(self, name: str) -> Optional[dict[str, Any]]:
         nm = name.lstrip("@")
@@ -3144,8 +3824,61 @@ class RemoteBoardStore:
                 return m
         return None
 
-    def register_member(self, name: str, **kwargs: Any) -> dict[str, Any]:
-        return dict(self._req("POST", "/v1/register", {"name": name, **kwargs}))
+    def register_member(
+        self,
+        name: str,
+        pane_id: Optional[str] = None,
+        machine: Optional[str] = None,
+        agent_kind: Optional[str] = None,
+        herdr_name: Optional[str] = None,
+        role: Optional[str] = None,
+        cwd: Optional[str] = None,
+        session_id: Optional[str] = None,
+        status: str = "idle",
+    ) -> dict[str, Any]:
+        return dict(
+            self._req(
+                "POST",
+                "/v1/register",
+                {
+                    "name": name,
+                    "pane_id": pane_id,
+                    "machine": machine,
+                    "agent_kind": agent_kind,
+                    "herdr_name": herdr_name,
+                    "role": role,
+                    "cwd": cwd,
+                    "session_id": session_id,
+                    "status": status,
+                },
+            )
+        )
+
+    def unregister_member(self, name: str) -> bool:
+        res = self._req("POST", "/v1/unregister", {"name": name})
+        return bool(res.get("ok"))
+
+    def update_member_status(
+        self,
+        name: str,
+        status: str,
+        agent_kind: Optional[str] = None,
+        herdr_name: Optional[str] = None,
+        cwd: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> None:
+        self._req(
+            "POST",
+            "/v1/member/status",
+            {
+                "name": name,
+                "status": status,
+                "agent_kind": agent_kind,
+                "herdr_name": herdr_name,
+                "cwd": cwd,
+                "session_id": session_id,
+            },
+        )
 
     def list_channels(self) -> list[dict[str, Any]]:
         return list(self._req("GET", "/v1/channels"))
@@ -3160,6 +3893,22 @@ class RemoteBoardStore:
         res = self._req("POST", "/v1/channel/unsub", {"channel": channel, "member_name": member_name})
         return bool(res.get("ok"))
 
+    def list_channel_subs(self, channel: str) -> list[str]:
+        qs = urllib.parse.urlencode({"channel": channel})
+        return list(self._req("GET", f"/v1/channel/subs?{qs}"))
+
+    def latest_channel_ts(self, channel: str) -> Optional[float]:
+        qs = urllib.parse.urlencode({"channel": channel})
+        res = self._req("GET", f"/v1/channel/latest_ts?{qs}")
+        val = res.get("ts") if isinstance(res, dict) else None
+        return float(val) if val is not None else None
+
+    def get_message(self, msg_id: int) -> Optional[dict[str, Any]]:
+        res = self._req("GET", f"/v1/message?id={int(msg_id)}")
+        if isinstance(res, dict) and "message" in res:
+            return res["message"]
+        return dict(res) if res else None
+
     def read_messages(
         self,
         limit: int = 10,
@@ -3167,9 +3916,11 @@ class RemoteBoardStore:
         all_boards: bool = False,
         channel: Optional[str] = "general",
     ) -> list[dict[str, Any]]:
-        q = {"limit": str(limit)}
+        q: dict[str, str] = {"limit": str(limit)}
         if since_id is not None:
             q["since"] = str(since_id)
+        if all_boards:
+            q["all_boards"] = "1"
         if channel is not None:
             q["channel"] = channel
         qs = urllib.parse.urlencode(q)
@@ -3179,8 +3930,16 @@ class RemoteBoardStore:
         rows = self.read_messages(limit=1, channel="*")
         return max((int(r["id"]) for r in rows), default=0)
 
-    def advance_last_read(self, name: str, msg_id: int) -> None:
-        pass
+    def get_last_read(self, name: str, channel: Optional[str] = None) -> int:
+        q: dict[str, str] = {"name": name}
+        if channel is not None:
+            q["channel"] = channel
+        qs = urllib.parse.urlencode(q)
+        res = self._req("GET", f"/v1/read/cursor?{qs}")
+        return int(res.get("last_read_id", 0))
+
+    def advance_last_read(self, name: str, msg_id: int, channel: Optional[str] = None) -> None:
+        self._req("POST", "/v1/read/ack", {"name": name, "msg_id": msg_id, "channel": channel})
 
     def post_message(
         self,
@@ -3191,6 +3950,7 @@ class RemoteBoardStore:
         mentions: Optional[list[str]] = None,
         channel: str = "general",
         severity: str = "info",
+        meta: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         res = self._req(
             "POST",
@@ -3203,13 +3963,81 @@ class RemoteBoardStore:
                 "mentions": mentions,
                 "channel": channel,
                 "severity": severity,
+                "meta": meta,
             },
         )
         self._last_deliveries = res.get("deliveries", [])
         return dict(res.get("message", res))
 
-    def list_deliveries(self, include_all: bool = False) -> list[dict[str, Any]]:
-        return []
+    def edit_message(self, msg_id: int, new_body: str) -> Optional[dict[str, Any]]:
+        res = self._req("POST", "/v1/edit", {"id": msg_id, "body": new_body})
+        return res.get("message") if isinstance(res, dict) else None
+
+    def delete_message(self, msg_id: int) -> bool:
+        res = self._req("POST", "/v1/delete", {"id": msg_id})
+        return bool(res.get("ok"))
+
+    def dismiss_attention(self, msg_id: int) -> None:
+        self._req("POST", "/v1/attention/dismiss", {"id": msg_id})
+
+    def list_open_attentions(self, channel: Optional[str] = None) -> list[dict[str, Any]]:
+        path = "/v1/attentions"
+        if channel is not None:
+            path += f"?{urllib.parse.urlencode({'channel': channel})}"
+        return list(self._req("GET", path))
+
+    def board_has_activity(self, board_name: str) -> bool:
+        qs = urllib.parse.urlencode({"target_board": board_name})
+        res = self._req("GET", f"/v1/board/activity?{qs}")
+        return bool(res.get("active"))
+
+    def create_delivery(
+        self,
+        message_id: int,
+        target_name: str,
+        status: str = "queued",
+        attempts: int = 0,
+        last_error: Optional[str] = None,
+    ) -> dict[str, Any]:
+        return dict(
+            self._req(
+                "POST",
+                "/v1/delivery/create",
+                {
+                    "message_id": message_id,
+                    "target_name": target_name,
+                    "status": status,
+                    "attempts": attempts,
+                    "last_error": last_error,
+                },
+            )
+        )
+
+    def update_delivery(
+        self,
+        delivery_id: int,
+        status: str,
+        inc_attempt: bool = False,
+        last_error: Optional[str] = None,
+    ) -> None:
+        self._req(
+            "POST",
+            "/v1/delivery/update",
+            {
+                "id": delivery_id,
+                "status": status,
+                "inc_attempt": inc_attempt,
+                "last_error": last_error,
+            },
+        )
+
+    def delete_delivery(self, delivery_id: int) -> bool:
+        res = self._req("POST", "/v1/delivery/delete", {"id": delivery_id})
+        return bool(res.get("ok"))
+
+    def list_deliveries(self, include_all: bool = False, limit: int = 200) -> list[dict[str, Any]]:
+        qs = urllib.parse.urlencode({"all": "1" if include_all else "0", "limit": str(limit)})
+        return list(self._req("GET", f"/v1/deliveries?{qs}"))
 
     def prune_messages(
         self,
@@ -3226,6 +4054,27 @@ class RemoteBoardStore:
         )
         return int(res.get("deleted", 0))
 
+    def compact(
+        self,
+        target_arg: str,
+        message_text: str = "",
+        sender: str = "remote",
+        delay: float = 2.0,
+        force: bool = False,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        res = self._req(
+            "POST",
+            "/v1/compact",
+            {
+                "target": target_arg,
+                "message": message_text,
+                "sender": sender,
+                "delay": delay,
+                "force": force,
+            },
+        )
+        return dict(res.get("message", {})), list(res.get("outcomes", []))
+
 
 class RemoteDispatcher:
     """No-op client-side dispatcher; server dispatches on POST /v1/post."""
@@ -3235,6 +4084,9 @@ class RemoteDispatcher:
 
     def dispatch_message(self, msg: dict[str, Any], force: bool = False) -> list[dict[str, Any]]:
         return list(getattr(self.store, "_last_deliveries", []))
+
+    def flush_once(self) -> tuple[int, int]:
+        return (0, 0)
 
     def sync_members_with_herdr(self) -> list[dict[str, Any]]:
         return self.store.list_members()
@@ -3296,13 +4148,70 @@ def cmd_receive(args: argparse.Namespace) -> int:
     return 0
 
 
+def _extract_host_only(raw_host: str) -> str:
+    h = raw_host.strip().lower()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        return h[1:end] if end != -1 else h
+    if h.count(":") == 1:
+        return h.split(":", 1)[0]
+    return h
+
+
 def cmd_serve(store: BoardStore, dispatcher: Dispatcher, herdr: PaneDriver, args: argparse.Namespace) -> int:
+    loopback_hosts = {"127.0.0.1", "localhost", "::1"}
+    bind_host = args.bind.strip().lower().strip("[]")
+    is_loopback_bind = bind_host in loopback_hosts
+    is_wildcard_bind = bind_host in ("0.0.0.0", "::", "")
+
     token = args.token or os.environ.get("BOARD_TOKEN")
-    if args.bind not in ("127.0.0.1", "::1", "localhost") and not token:
+    token_file: Optional[Path] = None
+    if not is_loopback_bind and not token:
         print("error: --token (or BOARD_TOKEN) is required when binding to a non-loopback address", file=sys.stderr)
         return 1
-    db_lock = threading.Lock()
+    if not token:
+        token = secrets.token_urlsafe(32)
+        token_file = store.state_dir / "serve.token"
+        fd = os.open(str(token_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (token + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.chmod(token_file, 0o600)
+
+    db_lock = threading.RLock()
     max_body_bytes = 1_048_576
+    allowed_hosts = set(loopback_hosts)
+    if bind_host and not is_wildcard_bind:
+        allowed_hosts.add(bind_host)
+
+    class _LockedStoreProxy:
+        def __init__(self, target: BoardStore, lock: threading.RLock) -> None:
+            self._target = target
+            self._lock = lock
+
+        def __getattr__(self, name: str) -> Any:
+            attr = getattr(self._target, name)
+            if not callable(attr):
+                return attr
+
+            def _wrapped(*a: Any, **kw: Any) -> Any:
+                with self._lock:
+                    return attr(*a, **kw)
+
+            return _wrapped
+
+    def _get_req_store(req_board: Optional[str]) -> tuple[Any, Optional[BoardStore]]:
+        b = (req_board or store.board_name).strip() or store.board_name
+        if b == store.board_name:
+            return _LockedStoreProxy(store, db_lock), None
+        scoped = BoardStore(store.state_dir, store.db_file, board_name=b)
+        return _LockedStoreProxy(scoped, threading.RLock()), scoped
+
+    class _BadRequestError(ValueError):
+        pass
 
     class BoardHTTPHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *a: Any) -> None:
@@ -3316,82 +4225,266 @@ def cmd_serve(store: BoardStore, dispatcher: Dispatcher, herdr: PaneDriver, args
             self.end_headers()
             self.wfile.write(body)
 
+        def _host_origin_ok(self) -> tuple[bool, str]:
+            raw_host = self.headers.get("Host", "")
+            req_host = _extract_host_only(raw_host)
+            if not req_host or any(c.isspace() for c in raw_host):
+                return False, "invalid Host header"
+            if is_loopback_bind and req_host not in loopback_hosts:
+                return False, "forbidden Host"
+            if not is_wildcard_bind and not is_loopback_bind and req_host not in allowed_hosts:
+                return False, "forbidden Host"
+
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                parsed_org = urllib.parse.urlparse(origin)
+                org_host = (parsed_org.hostname or "").lower()
+                if parsed_org.scheme not in ("http", "https") or not org_host:
+                    return False, "forbidden Origin"
+                if is_loopback_bind and org_host not in loopback_hosts:
+                    return False, "forbidden Origin"
+                if not is_loopback_bind and org_host != req_host and org_host not in allowed_hosts:
+                    return False, "forbidden Origin"
+            return True, ""
+
         def _auth_ok(self) -> bool:
-            if not token:
-                return True
             hdr = self.headers.get("Authorization", "")
             return hmac.compare_digest(hdr, f"Bearer {token}")
 
         def _read_json(self) -> dict[str, Any]:
-            ln = int(self.headers.get("Content-Length") or "0")
+            ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                raise PermissionError("Content-Type must be application/json")
+            try:
+                ln = int(self.headers.get("Content-Length") or "0")
+            except ValueError as exc:
+                raise _BadRequestError("invalid Content-Length") from exc
             if ln < 0 or ln > max_body_bytes:
-                raise ValueError(f"invalid Content-Length: {ln}")
+                raise _BadRequestError(f"invalid Content-Length: {ln}")
             raw = self.rfile.read(ln) if ln > 0 else b"{}"
-            return json.loads(raw.decode("utf-8", errors="replace"))
+            try:
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError as exc:
+                raise _BadRequestError(f"invalid JSON: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise _BadRequestError("JSON body must be an object")
+            return parsed
+
+        @staticmethod
+        def _req_str(data: dict[str, Any], key: str) -> str:
+            val = data.get(key)
+            if not isinstance(val, str) or not val.strip():
+                raise _BadRequestError(f"missing or invalid '{key}'")
+            return val
+
+        @staticmethod
+        def _qs_int(qs: dict[str, list[str]], key: str, default: Optional[int] = None) -> Optional[int]:
+            if key not in qs or not qs[key]:
+                return default
+            try:
+                return int(qs[key][0])
+            except ValueError as exc:
+                raise _BadRequestError(f"invalid integer query param '{key}'") from exc
 
         def do_GET(self) -> None:
+            ok_ho, ho_err = self._host_origin_ok()
+            if not ok_ho:
+                self._send_json(403, {"error": ho_err})
+                return
             if not self._auth_ok():
                 self._send_json(401, {"error": "unauthorized"})
                 return
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
-            with db_lock:
+            req_board = qs.get("board", [None])[0]
+            req_store, owned_store = _get_req_store(req_board)
+            try:
                 if parsed.path == "/v1/health":
-                    self._send_json(200, {"ok": True, "board": store.board_name})
+                    self._send_json(200, {"ok": True, "board": req_store.board_name})
                 elif parsed.path == "/v1/members":
-                    self._send_json(200, store.list_members())
+                    all_b = qs.get("all_boards", ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(200, req_store.list_members(all_boards=all_b))
                 elif parsed.path == "/v1/channels":
-                    self._send_json(200, store.list_channels())
-                elif parsed.path == "/v1/read":
-                    limit = int(qs.get("limit", ["10"])[0])
-                    since = int(qs["since"][0]) if "since" in qs else None
+                    self._send_json(200, req_store.list_channels())
+                elif parsed.path == "/v1/channel/subs":
                     ch = qs.get("channel", ["general"])[0]
-                    self._send_json(200, store.read_messages(limit=limit, since_id=since, channel=ch))
+                    self._send_json(200, req_store.list_channel_subs(ch))
+                elif parsed.path == "/v1/channel/latest_ts":
+                    ch = qs.get("channel", ["general"])[0]
+                    self._send_json(200, {"ts": req_store.latest_channel_ts(ch)})
+                elif parsed.path == "/v1/message":
+                    mid = self._qs_int(qs, "id")
+                    if mid is None:
+                        raise _BadRequestError("missing 'id'")
+                    self._send_json(200, {"message": req_store.get_message(mid)})
+                elif parsed.path == "/v1/read":
+                    limit = self._qs_int(qs, "limit", 10)
+                    assert limit is not None
+                    since = self._qs_int(qs, "since", None)
+                    all_b = qs.get("all_boards", ["0"])[0] in ("1", "true", "yes")
+                    ch = qs.get("channel", ["general"])[0]
+                    self._send_json(200, req_store.read_messages(limit=limit, since_id=since, all_boards=all_b, channel=ch))
+                elif parsed.path == "/v1/read/cursor":
+                    name = qs.get("name", [""])[0]
+                    if not name:
+                        raise _BadRequestError("missing 'name'")
+                    ch = qs.get("channel", [None])[0]
+                    self._send_json(200, {"last_read_id": req_store.get_last_read(name, channel=ch)})
+                elif parsed.path == "/v1/attentions":
+                    ch = qs.get("channel", [None])[0]
+                    self._send_json(200, req_store.list_open_attentions(channel=ch))
+                elif parsed.path == "/v1/board/activity":
+                    tb = qs.get("target_board", [req_store.board_name])[0]
+                    self._send_json(200, {"active": req_store.board_has_activity(tb)})
+                elif parsed.path == "/v1/deliveries":
+                    inc_all = qs.get("all", ["0"])[0] in ("1", "true", "yes")
+                    limit = self._qs_int(qs, "limit", 200)
+                    assert limit is not None
+                    self._send_json(200, req_store.list_deliveries(include_all=inc_all, limit=limit))
                 else:
                     self._send_json(404, {"error": "not found"})
+            except _BadRequestError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            finally:
+                if owned_store is not None:
+                    owned_store.close()
 
         def do_POST(self) -> None:
+            ok_ho, ho_err = self._host_origin_ok()
+            if not ok_ho:
+                self._send_json(403, {"error": ho_err})
+                return
             if not self._auth_ok():
                 self._send_json(401, {"error": "unauthorized"})
                 return
             parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
             try:
                 data = self._read_json()
-            except Exception as exc:
+            except PermissionError as exc:
+                self._send_json(415, {"error": str(exc)})
+                return
+            except _BadRequestError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
-            with db_lock:
+
+            req_board = data.get("board") or qs.get("board", [None])[0]
+            req_store, owned_store = _get_req_store(req_board)
+            req_dispatcher = Dispatcher(req_store, herdr, local=dispatcher.local, db_path=dispatcher.db_path)
+            try:
                 if parsed.path == "/v1/post":
-                    msg = store.post_message(
-                        sender=data.get("sender") or "remote",
+                    post_sender = data.get("sender") or "remote"
+                    post_kind = data.get("kind") or "post"
+                    if post_sender.strip().lstrip("@").lower() in get_human_handles() and post_kind != "hitl_reply":
+                        remote_hk = self.headers.get("X-Board-Human-Key", "").strip()
+                        expected_hk: Optional[str] = None
+                        hk_file = store.state_dir / "human.key"
+                        if hk_file.is_file():
+                            try:
+                                expected_hk = hk_file.read_text(encoding="utf-8").strip() or None
+                            except OSError:
+                                expected_hk = None
+                        if expected_hk is None:
+                            expected_hk = os.environ.get("BOARD_HUMAN_KEY", "").strip() or None
+                        if not (remote_hk and expected_hk and hmac.compare_digest(remote_hk, expected_hk)):
+                            self._send_json(
+                                403,
+                                {"error": f"@{post_sender.lstrip('@')} is a reserved human handle (BOARD_HUMAN_KEY required)"},
+                            )
+                            return
+                    msg = req_store.post_message(
+                        sender=post_sender,
                         body=data.get("body") or "",
-                        kind=data.get("kind") or "post",
+                        kind=post_kind,
                         reply_to=data.get("reply_to"),
                         mentions=data.get("mentions"),
                         channel=data.get("channel") or "general",
                         severity=data.get("severity") or "info",
+                        meta=data.get("meta"),
                     )
-                    deliveries = dispatcher.dispatch_message(msg)
+                    # db_lock is NOT held during slow driver subprocess dispatch calls
+                    deliveries = req_dispatcher.dispatch_message(msg)
                     self._send_json(200, {"message": msg, "deliveries": deliveries})
+                elif parsed.path == "/v1/edit":
+                    msg_id = int(data["id"])
+                    body = str(data.get("body", ""))
+                    msg = req_store.edit_message(msg_id, body)
+                    if msg is None:
+                        self._send_json(404, {"error": "message not found"})
+                    else:
+                        self._send_json(200, {"message": msg})
+                elif parsed.path == "/v1/delete":
+                    ok = req_store.delete_message(int(data["id"]))
+                    self._send_json(200, {"ok": ok})
                 elif parsed.path == "/v1/register":
-                    m = store.register_member(
-                        name=data["name"],
+                    m = req_store.register_member(
+                        name=self._req_str(data, "name"),
                         pane_id=data.get("pane_id"),
                         machine=data.get("machine"),
+                        agent_kind=data.get("agent_kind"),
+                        herdr_name=data.get("herdr_name"),
                         role=data.get("role"),
+                        cwd=data.get("cwd"),
+                        session_id=data.get("session_id"),
+                        status=data.get("status") or "idle",
                     )
                     self._send_json(200, m)
+                elif parsed.path == "/v1/unregister":
+                    ok = req_store.unregister_member(self._req_str(data, "name"))
+                    self._send_json(200, {"ok": ok})
+                elif parsed.path == "/v1/member/status":
+                    req_store.update_member_status(
+                        name=self._req_str(data, "name"),
+                        status=self._req_str(data, "status"),
+                        agent_kind=data.get("agent_kind"),
+                        herdr_name=data.get("herdr_name"),
+                        cwd=data.get("cwd"),
+                        session_id=data.get("session_id"),
+                    )
+                    self._send_json(200, {"ok": True})
                 elif parsed.path == "/v1/channel/create":
-                    c = store.create_channel(data["name"], data.get("description", ""))
+                    c = req_store.create_channel(self._req_str(data, "name"), data.get("description", ""))
                     self._send_json(200, c)
                 elif parsed.path == "/v1/channel/sub":
-                    r = store.subscribe_channel(data["channel"], data["member_name"])
+                    r = req_store.subscribe_channel(self._req_str(data, "channel"), self._req_str(data, "member_name"))
                     self._send_json(200, r)
                 elif parsed.path == "/v1/channel/unsub":
-                    ok = store.unsubscribe_channel(data["channel"], data["member_name"])
+                    ok = req_store.unsubscribe_channel(self._req_str(data, "channel"), self._req_str(data, "member_name"))
+                    self._send_json(200, {"ok": ok})
+                elif parsed.path == "/v1/read/ack":
+                    req_store.advance_last_read(
+                        self._req_str(data, "name"),
+                        int(data["msg_id"]),
+                        channel=data.get("channel"),
+                    )
+                    self._send_json(200, {"ok": True})
+                elif parsed.path == "/v1/attention/dismiss":
+                    req_store.dismiss_attention(int(data["id"]))
+                    self._send_json(200, {"ok": True})
+                elif parsed.path == "/v1/delivery/create":
+                    rec = req_store.create_delivery(
+                        message_id=int(data["message_id"]),
+                        target_name=self._req_str(data, "target_name"),
+                        status=data.get("status") or "queued",
+                        attempts=int(data.get("attempts", 0)),
+                        last_error=data.get("last_error"),
+                    )
+                    self._send_json(200, rec)
+                elif parsed.path == "/v1/delivery/update":
+                    req_store.update_delivery(
+                        delivery_id=int(data["id"]),
+                        status=self._req_str(data, "status"),
+                        inc_attempt=bool(data.get("inc_attempt", False)),
+                        last_error=data.get("last_error"),
+                    )
+                    self._send_json(200, {"ok": True})
+                elif parsed.path == "/v1/delivery/delete":
+                    ok = req_store.delete_delivery(int(data["id"]))
                     self._send_json(200, {"ok": ok})
                 elif parsed.path == "/v1/prune":
-                    deleted = store.prune_messages(
+                    deleted = req_store.prune_messages(
                         keep=int(data.get("keep", 500)),
                         days=data.get("days"),
                         older_than_secs=data.get("older_than_secs"),
@@ -3400,8 +4493,8 @@ def cmd_serve(store: BoardStore, dispatcher: Dispatcher, herdr: PaneDriver, args
                     self._send_json(200, {"deleted": deleted})
                 elif parsed.path == "/v1/compact":
                     msg, outcomes = execute_compact(
-                        store,
-                        dispatcher,
+                        req_store,
+                        req_dispatcher,
                         herdr,
                         data.get("target", "self"),
                         data.get("message", ""),
@@ -3414,9 +4507,18 @@ def cmd_serve(store: BoardStore, dispatcher: Dispatcher, herdr: PaneDriver, args
                     self._send_json(200, {"message": msg, "outcomes": outcomes})
                 else:
                     self._send_json(404, {"error": "not found"})
+            except (_BadRequestError, KeyError, TypeError, ValueError) as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            finally:
+                if owned_store is not None:
+                    owned_store.close()
 
     srv = http.server.ThreadingHTTPServer((args.bind, args.port), BoardHTTPHandler)
-    print(f"board serve listening on http://{args.bind}:{args.port} (board={store.board_name}, auth={'on' if token else 'off'})", flush=True)
+    if token_file is not None:
+        print(f"board serve: generated token at {token_file} (mode 0600)", flush=True)
+    print(f"board serve listening on http://{args.bind}:{args.port} (board={store.board_name}, auth=on)", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -3424,6 +4526,27 @@ def cmd_serve(store: BoardStore, dispatcher: Dispatcher, herdr: PaneDriver, args
     finally:
         srv.server_close()
     return 0
+
+
+def _prepare_tui_terminal() -> Optional[str]:
+    """Ensure stdout/stdin are a TTY and probe terminfo with xterm-256color/xterm fallback."""
+    if not (sys.stdout.isatty() and sys.stdin.isatty()):
+        return "board TUI requires an interactive terminal (TTY)"
+    cur_term = os.environ.get("TERM", "").strip()
+    candidates: list[str] = []
+    if cur_term:
+        candidates.append(cur_term)
+    for fb in ("xterm-256color", "xterm"):
+        if fb not in candidates:
+            candidates.append(fb)
+    for term in candidates:
+        os.environ["TERM"] = term
+        try:
+            curses.setupterm(term, sys.stdout.fileno())
+            return None
+        except curses.error:
+            continue
+    return f"unable to initialize terminal (TERM={cur_term or 'unset'})"
 
 
 def main() -> int:
@@ -3441,6 +4564,10 @@ def main() -> int:
     try:
         sub = args.subcommand
         if args.edit and sub is None:
+            term_err = _prepare_tui_terminal()
+            if term_err:
+                print(term_err, file=sys.stderr)
+                return 1
             def _run_edit(stdscr: curses.window) -> None:
                 theme = init_theme(args.no_color)
                 EditViewerTUI(store, dispatcher, theme).run(stdscr)
@@ -3448,11 +4575,15 @@ def main() -> int:
             return 0
 
         if sub is None or sub == "ui":
+            term_err = _prepare_tui_terminal()
+            if term_err:
+                print(term_err, file=sys.stderr)
+                return 1
             scope_label = "local" if args.local else ("custom" if args.db else "global")
             signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
             def _run_ui(stdscr: curses.window) -> None:
                 theme = init_theme(args.no_color)
-                BoardTUI(store, dispatcher, herdr, theme, scope_label).run(stdscr)
+                BoardTUI(store, dispatcher, herdr, theme, scope_label, sender=getattr(args, "sender", None)).run(stdscr)
             try:
                 curses.wrapper(_run_ui)
             except KeyboardInterrupt:
@@ -3499,6 +4630,10 @@ def main() -> int:
             return cmd_edit_msg(store, args)
         if sub == "delete":
             return cmd_delete_msg(store, args)
+        if sub == "whoami":
+            return cmd_whoami(store, herdr, args)
+        if sub == "doctor":
+            return cmd_doctor(store, herdr, args)
         return 0
     finally:
         store.close()

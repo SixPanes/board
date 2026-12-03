@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import stat
@@ -133,7 +132,7 @@ elif args[0] == "capture-pane":
             os.environ.update(old_env)
 
     def test_tailscale_send_and_receive_mock(self) -> None:
-        ts_bin = _make_exec(
+        _make_exec(
             self.root / "tailscale",
             f"""#!/usr/bin/env python3
 import sys

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sixpanes-board"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-dependency SQLite terminal message board, dispatcher, and TUI for multi-agent + human workflows."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -24,6 +24,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Communications :: Chat",
   "Topic :: Terminals",
 ]

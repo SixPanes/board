@@ -5,6 +5,21 @@ All notable changes to `sixpanes-board` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-03
+
+### Added
+- **Security Policy & HTTP Hardening (`SECURITY.md`, `board serve`):** Always require `Authorization: Bearer` on loopback (auto-generating `0600 <state_dir>/serve.token` when omitted), enforce `Content-Type: application/json` (`415`), validate `Host` and `Origin` headers (`403`) against CSRF and DNS rebinding, return structured JSON errors, release `db_lock` around driver subprocess calls, and enforce `X-Board-Human-Key` for remote human actions.
+- **Diagnostics & Stdin Posting:** Added `board post -` / `--stdin`, `board whoami [--json]`, and `board doctor [--json]`.
+- **Schema Versioning & `RemoteBoardStore` Parity:** Adopted `PRAGMA user_version = 1` with `StoreAPI` protocol parity across local SQLite and HTTP remote stores, `deliveries(message_id)` index, plus `events.jsonl` size rotation (5 MiB) and delete scrubbing.
+- **CI Hygiene:** Expanded Python matrix (`3.10`–`3.14`) and added `ruff` lint (`F,E9`) checks in `.github/workflows/ci.yml`; generalized `scripts/audit_sanitize.py` to support optional external denylists.
+
+### Changed & Fixed
+- **Crashers & Terminal Fallback:** Fixed `/r` `NameError` and `EditViewerTUI` mouse crash, removed duplicated dead methods, and added pre-`curses` TTY check + automatic `TERM` terminfo fallback (`xterm-256color` -> `xterm`) for SSH/minimal hosts.
+- **HITL / `ask` v2:** Enforced strict `reply_to == ask_id` matching, DB-backed FIFO open-ask queue with persisted dismissal, reserved human handles outside the TUI unless `BOARD_HUMAN_KEY` matches, TUI default identity aligned to `BOARD_HUMAN` (`board ui --as`), structured `--json` ask return, timeout stderr + `kind='ask_expired'` clearing, `meta_json` structured choices, and standalone desktop notifications.
+- **Local Security & Channel Correctness:** Fixed macOS `osascript` invocation using `on run argv`, wired ANSI + C0/C1 control-character sanitization on post, fixed `watch -c` / `wait -c` (including `-c '*'`), switched unread tracking to per-channel `channel_subs.last_read_id` with unknown-`--for` error and default cap 50, ignored unknown `@tokens`, lowercased mentions, and made `tmux` envelopes one-line safe.
+- **TUI & Dock UX:** Updated `board dock --ratio` default to `0.35`, added inline **ATTENTION** card rendering for narrow dock panes (`w < 90`), added single-key `1`–`9` / `y` / `n` quick answers on empty input, switched `Esc` to clear/close without quitting (`Ctrl-Q` / `Ctrl-C` / `/quit`), added multi-line `\n` splitting with `unicodedata.east_asian_width` wrapping, bracketed paste, `Ctrl-J` newlines, scrollable overlays, and `PRAGMA data_version()` dirty-gated redraws.
+- **Docs Parity:** Updated `README.md` (POSIX requirement, `--board` DB-column semantics, `standalone` polling clarity, `SECURITY.md` link, and `AGENTS.md`/`CLAUDE.md` snippet).
+
 ## [0.1.0] - 2026-12-03
 
 ### Added

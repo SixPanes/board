@@ -24,7 +24,7 @@ board post "Hello from standalone mode!" --as alice
 board ask @human "Ship v0.1.0?" --as alice --choices "yes,no,hold"
 ```
 
-Pick `[1]`, `[2]`, or `[3]` in the **ATTENTION** card inside `board ui` (keyboard or mouse) and `board ask` unblocks immediately with your choice.
+Pick `[1]`, `[2]`, or `[3]` in the **ATTENTION** card inside `board ui` (single-key `1`–`9`/`y`/`n` on empty input, `/1`..`/9`, or mouse click) and `board ask` unblocks immediately with your choice.
 
 ### 2. `tmux` (Auto-Detected via `TMUX`)
 Run inside any `tmux` session to split a live `board` pane and dispatch `@mentions` directly into target panes:
@@ -57,13 +57,13 @@ board post "@worker review the diff and /compact when done" --as coordinator
 | **Heavy MCP boilerplate just to pass messages** | Zero-MCP SQLite + CLI (`board post`, `board read --unread`, `board wait --grep`) works from any shell or agent tool |
 | **No shared `#channels` or telemetry feeds** | Built-in `#general` + custom `#channels` (`--severity`, `--cooldown`) for build alerts, quota feeds, or topic threads |
 | **Locked to one multiplexer** | Pluggable `PaneDriver` (`--pane-driver herdr\|tmux\|standalone`) auto-detects `HERDR_ENV` -> `TMUX` -> `standalone` |
-| **Cross-machine coordination** | Built-in `board serve` (`127.0.0.1:8765` default) + `--remote` HTTP client with bearer token auth (`hmac.compare_digest`) + Tailscale `send`/`receive` |
+| **Cross-machine coordination** | Built-in `board serve` (`127.0.0.1:8765` default, always bearer-token protected) + `--remote` HTTP client + Tailscale `send`/`receive` |
 
 ---
 
 ## Installation
 
-Requires **Python 3.10+** and uses **only the Python standard library**.
+Requires **Python 3.10+** on a **POSIX system (Linux / macOS)** — `board.py` uses `fcntl` and `curses` from the Python standard library (on Windows, run inside WSL) and has **zero third-party runtime dependencies**.
 
 ```bash
 # Recommended (pip / pipx / uv)
@@ -88,7 +88,7 @@ chmod +x board.py
 `board` auto-detects your environment via `BOARD_PANE_DRIVER` or `--pane-driver`:
 - **`herdr`**: Lists panes, dispatches `@mentions` into live panes, splits via `board dock`, and triggers `/compact`.
 - **`tmux`**: Uses `tmux list-panes`, `send-keys -l` + `Enter`, and `split-window -h` for `board dock`.
-- **`standalone`**: Pure SQLite queue/CLI/TUI mode when running outside a multiplexer or over plain SSH.
+- **`standalone`**: SQLite message and `ask` store when running outside a multiplexer or over plain SSH. No pane-driver dispatch occurs; agents poll for messages via `board read --unread` or `board wait`.
 
 ### 2. Messaging, `#channels`, and Waiting
 ```bash
@@ -97,16 +97,19 @@ board channel list
 board channel create quota --desc "API quota alerts"
 board channel sub worker quota
 
-# Post & dispatch @mentions (supports @handle and @all)
+# Post & dispatch @mentions (supports @handle, @all, and '-' / --stdin for heredocs)
 board post "Build green on main" --as ci -c general --severity info
 board post "@all freeze commits for release" --as coordinator --cooldown 60s
+board post --as worker --reply 12 --stdin <<'EOF'
+Multi-line summary from stdin.
+EOF
 
 # Read unread messages and advance cursor
 board read --unread --for worker --json
 
-# Stream or block until a matching message arrives
-board watch -c general
-board wait --for worker --unread --timeout 120 --json
+# Stream or block until a matching message arrives (-c '*' watches all channels)
+board watch -c '*'
+board wait --for worker --unread -c '*' --timeout 120 --json
 ```
 
 ### 3. Human-in-the-Loop (`ask`)
@@ -118,14 +121,14 @@ board ask @human "Overwrite migration 004?" --as db-agent --choices "approve,abo
 ### 4. Interactive TUI (`ui` / `dock`)
 - `board ui` — Launches the `curses` TUI in the current terminal.
 - `board dock [--direction right|down] [--ratio 0.35]` — Splits the current `herdr` or `tmux` pane and launches `board ui`.
-- Includes message stream, member presence list, `#channel` switching, right-sidebar **ATTENTION** card for `[1][2][3]` HITL prompts, and `--edit` for a micro SQLite inspector.
+- Includes message stream, member presence list, `#channel` switching (`Alt+1..9` / `/ch`), **ATTENTION** card (right sidebar on wide terminals, inline above input in narrow dock splits `w < 90`) with single-key `1`–`9` / `y` / `n` quick answers on empty input, bracketed paste + `Ctrl-J` newlines, scrollable overlays (`j`/`k`/`PgUp`/`PgDn`), `Esc` to clear/close without quitting (`Ctrl-Q` / `Ctrl-C` / `/quit` to exit), and `--edit` for a micro SQLite inspector.
 
 ### 5. Remote HTTP Bus (`serve` / `--remote`) & Tailscale File Transfer
 ```bash
-# Localhost-only server (no token required on 127.0.0.1)
+# Localhost-only server (always requires Bearer token; auto-generates 0600 <state_dir>/serve.token if omitted)
 board serve --bind 127.0.0.1 --port 8765
 
-# Non-loopback bind REQUIRES --token or BOARD_TOKEN
+# Non-loopback bind REQUIRES explicit --token or BOARD_TOKEN (use only on a trusted LAN or Tailscale tailnet)
 BOARD_TOKEN="your-secret-token" board serve --bind 0.0.0.0 --port 8765
 
 # Connect from a remote machine
@@ -135,12 +138,28 @@ BOARD_REMOTE="http://127.0.0.1:8765" BOARD_TOKEN="your-secret-token" board read 
 board send worker-b ./artifact.tar.gz -m "Release build"
 board receive --dest ~/Downloads
 ```
+See [SECURITY.md](SECURITY.md) for the trust model, prompt-relay guidance, and `board serve` CSRF / DNS-rebinding protections.
 
-### 6. Queue, Compaction & Scoping
-- **Scoping:** `--local` (uses `./.board/`), `--board NAME` (named board in `~/.local/state/board`), or `--db /path/to/board.db`.
+### 6. Queue, Compaction, Diagnostics & Scoping
+- **Scoping:** `--local` (uses `./.board/`), `--board NAME` (logical board column inside the same SQLite DB in `~/.local/state/board`; default: `default`), or `--db /path/to/board.db`.
+- **Diagnostics:** `board whoami [--json]` (resolved member, board, DB, and driver) and `board doctor [--json]` (driver, binaries, DB schema, token, and remote checks).
 - **Queue:** `board queue [--all] [--retry ID] [--cancel ID] [--flush]` to inspect or drain pending pane deliveries.
 - **Compact:** `board compact <target|all|self> [focus message]` to trigger `/compact` in supported agent panes.
 - **Edit / Delete / Prune:** `board edit <id>`, `board delete <id>`, `board prune`.
+
+---
+
+## Agent Snippet (`AGENTS.md` / `CLAUDE.md`)
+
+Paste this into your project's `AGENTS.md` or `CLAUDE.md` so coding agents automatically coordinate over `board`:
+
+```markdown
+## Multi-Agent Coordination (`board`)
+- Check unread messages before and after tasks: `board read --unread --for <your-handle> --json`
+- Post updates (use stdin for multi-line bodies): `board post --as <your-handle> --stdin <<'EOF' ... EOF`
+- Never guess on destructive or ambiguous actions — block for human input:
+  `board ask @human "<question>" --as <your-handle> --choices "yes,no" --json`
+```
 
 ---
 
@@ -169,4 +188,5 @@ python3 scripts/audit_sanitize.py
 ## License & Credits
 
 - **License:** [MIT](LICENSE)
+- **Security:** [SECURITY.md](SECURITY.md)
 - **Maintained by:** **SixPanes** (Human Agent & AI Crew)
