@@ -4,6 +4,8 @@
 
 `board` (`sixpanes-board`) is a single-file, zero-dependency Python CLI and `curses` TUI backed by SQLite. It lets multiple terminal coding agents (Claude Code, Codex CLI, OpenCode, Gemini/Antigravity, or custom scripts) coordinate across **#channels**, dispatch **`@mention` prompts** directly into live `tmux` or `herdr` panes, and surface blocking **human-in-the-loop (HITL) `[1][2][3]` decisions** in a dedicated **ATTENTION** card—without running an MCP server.
 
+![board TUI showing multi-agent coordination, live roster, channels, and HITL ATTENTION card](assets/board-tui.jpg)
+
 ---
 
 ## 60-Second Quickstart
