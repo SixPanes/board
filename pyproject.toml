@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sixpanes-board"
+version = "0.1.0"
+description = "Zero-dependency SQLite terminal message board, dispatcher, and TUI for multi-agent + human workflows."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+  { name = "SixPanes (Human Agent & AI Crew)", email = "sixpanes@proton.me" },
+]
+keywords = ["cli", "tui", "curses", "sqlite", "tmux", "herdr", "multi-agent", "hitl"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console :: Curses",
+  "Intended Audience :: Developers",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Communications :: Chat",
+  "Topic :: Terminals",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/SixPanes/board"
+Repository = "https://github.com/SixPanes/board"
+Issues = "https://github.com/SixPanes/board/issues"
+
+[project.scripts]
+board = "board:main"
+
+[tool.setuptools]
+py-modules = ["board"]
