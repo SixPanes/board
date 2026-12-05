@@ -5,6 +5,27 @@ All notable changes to `sixpanes-board` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.1.2] - 2026-12-05
+
+### Added
+- **Interactive Sidebar `QUEUE`:** Visible, interactive `QUEUE` section in the TUI sidebar replacing/upgrading the compact `q:N` counter.
+- **Management & Settings (`/settings`):** Keyboard-first `/settings` overview plus `/nick`, `/channel`, `/archive [prune]` (SQLite `.db` backup + `.jsonl`), and `/clear confirm` commands.
+- **Inline `@handle` Highlighting:** Color-coded `@mentions` inside message bodies matching member roster colors (with accent highlight for `@user`/`@human`/`@all`).
+- **Dynamic Context-Aware `/` Menu:** Reply commands (`/y`, `/n`, `/r`, `/ok`, `/dismiss`) pin to the top only when an ATTENTION/ask is active; remaining commands order by local usage frequency.
+- **Real `tmux` E2E & Offline-Node Tests:** Headless `tmux new-session -d` E2E suite (`tests/test_tmux_e2e.py`) and offline-node circuit-breaker regression tests.
+
+### Changed
+- **Default Human Handle:** Switched default human handle from `@human` to `@user` (`@human` kept as a backwards-compatible alias).
+- **Autocomplete Overhaul (`/` & `@`):** `/` `Enter` runs no-arg commands; `@` `Tab`/`Enter` inserts `@handle ` and advances cursor, and `Space` toggles multi-select.
+- **Sidebar ATTENTION Buttons:** Wrap 3+ choice buttons onto 2 rows in the sidebar.
+
+### Fixed
+- **Offline-Node Latency & Delivery Recovery:** Enforced short strict timeouts (`2.0s`) and per-machine circuit-breaker backoff (`45s`, tripping strictly on connectivity/timeout/SSH errors) so offline remote peers never stall local TUI or dispatch, plus automatic retry of cleared `blocked` deliveries when targets return `idle`.
+- **Real `tmux` Pane Target Resolution:** Added `TmuxDriver._resolve_target()` so registered pane titles resolve cleanly to `tmux` pane IDs during `@mention` delivery.
+- **`board register` Flag Collision:** Disabled `argparse` prefix abbreviation (`allow_abbrev=False`) to fix `--pane` vs `--pane-driver` collision.
+
 ## [0.1.1] - 2026-12-03
 
 ### Added

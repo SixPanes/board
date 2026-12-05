@@ -39,7 +39,7 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/n", "Answer pending ask with no"),
     ("/r", "Reply to pending attention (/r <text>)"),
     ("/ok", "Dismiss pending attention"),
-    ("/1-9", "Pick numbered choice on pending ask"),
+    ("/dismiss", "Dismiss pending attention"),
     ("/compact", "Compact agent (/compact <target|all|self> [msg])"),
     ("/focus", "Focus target agent pane"),
     ("/peek", "Read recent output from target agent"),
@@ -49,6 +49,11 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/roster", "Toggle live roster sidebar (Ctrl-R)"),
     ("/sync", "Sync members with live pane driver agents"),
     ("/board", "Switch active board (/board name)"),
+    ("/settings", "Manage handle, boards, channels & maintenance"),
+    ("/nick", "Change your handle (/nick <handle>)"),
+    ("/channel", "Switch or create channel (/channel <name>)"),
+    ("/archive", "Snapshot DB + export JSONL (/archive [prune])"),
+    ("/clear", "Clear active channel (/clear confirm)"),
     ("/help", "Show keybindings & commands"),
     ("/quit", "Exit board TUI"),
 ]
@@ -951,21 +956,77 @@ class HerdrDriver(PaneDriver):
     def enabled(self) -> bool:
         return self._force_enable or os.environ.get("HERDR_ENV") == "1"
 
+    _MACHINE_CIRCUIT_UNTIL: dict[str, float] = {}
+    CIRCUIT_COOLDOWN_S: float = 45.0
+    REMOTE_TIMEOUT_S: float = 2.0
+
+    @classmethod
+    def reset_circuit(cls, machine: Optional[str] = None) -> None:
+        if machine is None:
+            cls._MACHINE_CIRCUIT_UNTIL.clear()
+        else:
+            cls._MACHINE_CIRCUIT_UNTIL.pop(machine, None)
+
+    @classmethod
+    def is_circuit_open(cls, machine: str) -> bool:
+        until = cls._MACHINE_CIRCUIT_UNTIL.get(machine)
+        if until is None:
+            return False
+        if time.monotonic() < until:
+            return True
+        cls._MACHINE_CIRCUIT_UNTIL.pop(machine, None)
+        return False
+
+    @classmethod
+    def _trip_circuit(cls, machine: str) -> None:
+        cls._MACHINE_CIRCUIT_UNTIL[machine] = time.monotonic() + cls.CIRCUIT_COOLDOWN_S
+
     def current_pane_id(self) -> Optional[str]:
         return os.environ.get("HERDR_PANE_ID")
+
+    _CONNECTIVITY_ERROR_MARKERS: tuple[str, ...] = (
+        "timed out",
+        "connectionaborted",
+        "connection refused",
+        "permission denied",
+        "unreachable",
+        "could not resolve hostname",
+        "no route to host",
+        "broken pipe",
+        "ssh",
+        "unknown machine",
+        "connection reset",
+        "network is down",
+    )
+
+    @classmethod
+    def _is_connectivity_error(cls, stdout: str, stderr: str) -> bool:
+        combined = f"{stderr}\n{stdout}".lower()
+        return any(marker in combined for marker in cls._CONNECTIVITY_ERROR_MARKERS)
 
     def _run(self, args: list[str], timeout: float = 5.0, machine: Optional[str] = None) -> tuple[int, str, str]:
         if not self.enabled:
             return 1, "", "HERDR_ENV != 1"
         cmd = [self.herdr_bin]
         eff_machine = machine or self.machine
+        eff_timeout = timeout
         if eff_machine:
+            if self.is_circuit_open(eff_machine):
+                return 1, "", f"circuit open for offline machine '{eff_machine}'"
             cmd.extend(["--machine", eff_machine])
+            eff_timeout = min(timeout, self.REMOTE_TIMEOUT_S)
         cmd.extend(args)
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=eff_timeout)
+            if eff_machine:
+                if proc.returncode == 0 or not self._is_connectivity_error(proc.stdout, proc.stderr):
+                    self._MACHINE_CIRCUIT_UNTIL.pop(eff_machine, None)
+                else:
+                    self._trip_circuit(eff_machine)
             return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
         except Exception as exc:
+            if eff_machine:
+                self._trip_circuit(eff_machine)
             return 1, "", str(exc)
 
     def _run_json(self, args: list[str], timeout: float = 5.0, machine: Optional[str] = None) -> tuple[bool, dict[str, Any], str]:
@@ -1107,28 +1168,37 @@ class TmuxDriver(PaneDriver):
     def pane_list(self, workspace_id: Optional[str] = None) -> list[dict[str, Any]]:
         return self.agent_list()
 
+    def _resolve_target(self, target: str) -> str:
+        if not target or target.startswith("%"):
+            return target
+        for p in self.agent_list():
+            if p.get("name") == target or p.get("pane_id") == target:
+                return str(p.get("pane_id") or target)
+        return target
+
     def agent_prompt(self, target: str, text: str, machine: Optional[str] = None) -> tuple[bool, str]:
         if machine:
             return False, "tmux driver does not support remote --machine"
+        resolved = self._resolve_target(target)
         payload = " | ".join(ln.strip() for ln in text.splitlines() if ln.strip()) if "\n" in text else text
-        rc1, out1, err1 = self._run(["send-keys", "-t", target, "-l", payload], timeout=10.0)
+        rc1, out1, err1 = self._run(["send-keys", "-t", resolved, "-l", payload], timeout=10.0)
         if rc1 != 0:
             return False, err1 or out1 or f"tmux send-keys failed (rc={rc1})"
-        rc2, out2, err2 = self._run(["send-keys", "-t", target, "Enter"], timeout=5.0)
+        rc2, out2, err2 = self._run(["send-keys", "-t", resolved, "Enter"], timeout=5.0)
         if rc2 == 0:
             return True, ""
         return False, err2 or out2 or f"tmux Enter failed (rc={rc2})"
 
     def agent_rename(self, target: str, name: str) -> tuple[bool, str]:
-        rc, out, err = self._run(["select-pane", "-t", target, "-T", name], timeout=5.0)
+        rc, out, err = self._run(["select-pane", "-t", self._resolve_target(target), "-T", name], timeout=5.0)
         return rc == 0, err or out
 
     def agent_focus(self, target: str) -> tuple[bool, str]:
-        rc, out, err = self._run(["select-pane", "-t", target], timeout=5.0)
+        rc, out, err = self._run(["select-pane", "-t", self._resolve_target(target)], timeout=5.0)
         return rc == 0, err or out
 
     def agent_read(self, target: str, lines: int = 30) -> tuple[bool, str]:
-        rc, out, err = self._run(["capture-pane", "-p", "-t", target, "-S", f"-{lines}"], timeout=5.0)
+        rc, out, err = self._run(["capture-pane", "-p", "-t", self._resolve_target(target), "-S", f"-{lines}"], timeout=5.0)
         if rc == 0:
             return True, out
         return False, err or out
@@ -1344,6 +1414,7 @@ class Dispatcher:
                     f"Board: @{t_name} blocked",
                     f"Message #{msg['id']} from @{msg['sender']} is waiting",
                 )
+                need_flush = True
                 results.append(rec)
                 continue
 
@@ -1370,8 +1441,11 @@ class Dispatcher:
         return results
 
     def flush_once(self) -> tuple[int, int]:
-        """Try to flush queued deliveries once. Returns (sent_count, remaining_queued)."""
-        pending = [d for d in self.store.list_deliveries(include_all=False) if d["status"] == "queued"]
+        """Try to flush queued/blocked deliveries once. Returns (sent_count, remaining_pending)."""
+        pending = [
+            d for d in self.store.list_deliveries(include_all=False)
+            if d["status"] in ("queued", "blocked")
+        ]
         if not pending or not self.herdr.enabled:
             return 0, len(pending)
 
@@ -1384,18 +1458,24 @@ class Dispatcher:
         remaining = 0
         for t_name, d_list in by_target.items():
             _, herdr_target, status = self._resolve_target(t_name, agents)
+            m_rec = self.store.get_member(t_name)
+            t_machine = (m_rec.get("machine") or None) if m_rec else None
             if not herdr_target:
                 for d in d_list:
                     self.store.update_delivery(d["id"], "failed", inc_attempt=False, last_error="target unavailable")
                 continue
 
             if status == "blocked":
+                newly_blocked = any(d["status"] != "blocked" for d in d_list)
                 for d in d_list:
-                    self.store.update_delivery(d["id"], "blocked", inc_attempt=False, last_error="target agent is blocked")
-                self.herdr.notify(
-                    f"Board: @{t_name} blocked",
-                    f"{len(d_list)} queued message(s) waiting",
-                )
+                    if d["status"] != "blocked":
+                        self.store.update_delivery(d["id"], "blocked", inc_attempt=False, last_error="target agent is blocked")
+                if newly_blocked:
+                    self.herdr.notify(
+                        f"Board: @{t_name} blocked",
+                        f"{len(d_list)} queued message(s) waiting",
+                    )
+                remaining += len(d_list)
                 continue
 
             if status in ("idle", "done"):
@@ -1406,7 +1486,7 @@ class Dispatcher:
                         self.store.update_delivery(d["id"], "cancelled", last_error="message deleted")
                     continue
                 env = build_batch_envelope(valid_msgs, t_name)
-                ok, err = self.herdr.agent_prompt(herdr_target, env)
+                ok, err = self.herdr.agent_prompt(herdr_target, env, machine=t_machine)
                 for d in d_list:
                     if ok:
                         self.store.update_delivery(d["id"], "sent", inc_attempt=True, last_error=None)
@@ -1440,7 +1520,7 @@ class Dispatcher:
 # CLI Helpers & Subcommands
 # ---------------------------------------------------------------------------
 
-DEFAULT_HUMAN_HANDLES = ("human", "user")
+DEFAULT_HUMAN_HANDLES = ("user", "human")
 
 
 def get_human_handles() -> set[str]:
@@ -2582,6 +2662,12 @@ class BoardTUI:
         self.overlay_lines: Optional[tuple[str, list[str]]] = None
         self.overlay_scroll = 0
         self._in_paste = False
+        self.mention_multi: set[str] = set()
+        self.cmd_freq: dict[str, int] = {}
+        self._no_arg_slash = {
+            "/quit", "/help", "/queue", "/settings", "/y", "/n",
+            "/ok", "/dismiss", "/archive", "/all", "/follow",
+        }
 
     def _popup_items(self, members: list[dict[str, Any]]) -> tuple[str, str, list[tuple[str, str, str]]]:
         """Return (mode, prefix, [(insert_text, label, desc)])."""
@@ -2591,25 +2677,36 @@ class BoardTUI:
         if text.startswith("/"):
             token = text.split(" ", 1)[0]
             if " " not in text:
-                items = [
-                    (cmd + " ", cmd, desc)
-                    for cmd, desc in SLASH_COMMANDS
-                    if cmd.startswith(token)
+                reply_cmds = {"/y", "/n", "/r", "/ok", "/dismiss"}
+                has_attn = bool(self._open_attentions())
+                matched = [
+                    (idx, cmd, desc)
+                    for idx, (cmd, desc) in enumerate(SLASH_COMMANDS)
+                    if cmd.startswith(token) and (has_attn or cmd not in reply_cmds)
                 ]
+                matched.sort(
+                    key=lambda row: (
+                        0 if (has_attn and row[1] in reply_cmds) else 1,
+                        -self.cmd_freq.get(row[1], 0),
+                        row[0],
+                    )
+                )
+                items = [(cmd + " ", cmd, desc) for _, cmd, desc in matched]
                 return "slash", token, items
         m = re.search(r"(?:^|\s)(@[a-zA-Z0-9_-]*)$", text)
         if m:
             tok = m.group(1)
             q = tok[1:].lower()
             items: list[tuple[str, str, str]] = []
-            seen: set[str] = set()
             for mem in members:
                 if mem["name"].lower().startswith(q):
                     glyph = STATUS_GLYPHS.get(mem["status"], "◌")
-                    items.append((f"@{mem['name']} ", f"{glyph} @{mem['name']}", mem.get("role") or mem["status"]))
-                    seen.add(mem["name"])
+                    handle = f"@{mem['name']}"
+                    mark = "[x] " if handle in self.mention_multi else ""
+                    items.append((f"{handle} ", f"{mark}{glyph} {handle}", mem.get("role") or mem["status"]))
             if "all".startswith(q):
-                items.append(("@all ", "✦ @all", "notify all registered members"))
+                mark = "[x] " if "@all" in self.mention_multi else ""
+                items.append(("@all ", f"{mark}✦ @all", "notify all registered members"))
             return "mention", tok, items
         return "", "", []
 
@@ -2620,16 +2717,117 @@ class BoardTUI:
         elif mode == "mention":
             head = text[: len(text) - len(prefix)]
             self.input_buf = list(head + insert_text)
+        self.cursor_pos = len(self.input_buf)
         self.popup_idx = 0
 
     def _handle_slash(self, stdscr: curses.window, line: str) -> bool:
         """Execute slash command. Returns False to quit TUI."""
         parts = line.strip().split()
         cmd = parts[0].lower()
+        self.cmd_freq[cmd] = self.cmd_freq.get(cmd, 0) + 1
         arg1 = parts[1] if len(parts) > 1 else ""
 
         if cmd in ("/quit", "/q", "/exit"):
             return False
+        if cmd == "/settings":
+            chans = ", ".join(f"#{c['name']}" for c in self.store.list_channels()) or "#general"
+            self.overlay_lines = (
+                "SETTINGS & MANAGEMENT",
+                [
+                    f"Handle:  @{self.sender}   (change: /nick <handle>)",
+                    f"Board:   {self.store.board_name}   (switch/new: /board <name>)",
+                    f"Channel: #{self.active_channel}   (all: {chans})",
+                    "",
+                    "Commands:",
+                    "  /nick <handle>          Change your sender handle",
+                    "  /board <name>           Switch or create board",
+                    "  /ch <name>              Switch or create channel",
+                    "  /channel <name>         Switch or create channel",
+                    "  /archive [prune]        Snapshot DB + export JSONL",
+                    "  /clear confirm          Clear active channel messages",
+                    "  /queue                  Inspect delivery queue",
+                    "  /edit                   Open SQLite viewer/editor",
+                ],
+            )
+            self.overlay_scroll = 0
+            return True
+        if cmd == "/nick":
+            if not arg1:
+                self.notice = f"current handle: @{self.sender} (usage: /nick <handle>)"
+            else:
+                cleaned = re.sub(r"[^a-zA-Z0-9_.-]", "", arg1.strip().lstrip("@"))
+                if not cleaned:
+                    self.notice = "invalid handle (use letters, digits, _, -, .)"
+                else:
+                    self.sender = cleaned
+                    self.notice = f"handle set to @{self.sender}"
+            return True
+        if cmd == "/channel":
+            target_ch = arg1.lstrip("#") if arg1 else ""
+            if target_ch:
+                self.active_channel = target_ch
+                self.scroll_offset = 0
+                self.follow = True
+                self.notice = f"channel: #{self.active_channel}"
+            else:
+                self.notice = "usage: /channel <name>"
+            return True
+        if cmd == "/archive":
+            state_dir = getattr(self.store, "state_dir", None)
+            ts_tag = time.strftime("%Y%m%d-%H%M%S")
+            if state_dir is not None and hasattr(self.store, "conn"):
+                arch_dir = Path(state_dir) / "archive"
+                arch_dir.mkdir(parents=True, exist_ok=True)
+                out_db = arch_dir / f"{self.store.board_name}-{ts_tag}.db"
+                out_jsonl = arch_dir / f"{self.store.board_name}-{ts_tag}.jsonl"
+                with sqlite3.connect(str(out_db)) as bak_conn:
+                    self.store.conn.backup(bak_conn)
+                msgs = self.store.read_messages(since_id=0, limit=0, channel="*")
+                out_jsonl.write_text(
+                    "\n".join(json.dumps(m, default=str) for m in msgs) + ("\n" if msgs else ""),
+                    encoding="utf-8",
+                )
+                if arg1.lower() == "prune":
+                    with self.store.conn:
+                        self.store.conn.execute(
+                            "DELETE FROM deliveries WHERE message_id IN (SELECT id FROM messages WHERE board = ?)",
+                            (self.store.board_name,),
+                        )
+                        self.store.conn.execute(
+                            "DELETE FROM dismissed_attentions WHERE message_id IN (SELECT id FROM messages WHERE board = ?)",
+                            (self.store.board_name,),
+                        )
+                        self.store.conn.execute("DELETE FROM messages WHERE board = ?", (self.store.board_name,))
+                    self.notice = f"archived {len(msgs)} msgs ({out_db.name}) & pruned"
+                else:
+                    self.notice = f"archived {len(msgs)} msgs -> {out_db.name}"
+            else:
+                self.notice = "archive unavailable on remote store"
+            return True
+        if cmd == "/clear":
+            if arg1.lower() != "confirm":
+                self.notice = "type '/clear confirm' to delete active channel messages"
+                return True
+            if hasattr(self.store, "conn"):
+                with self.store.conn:
+                    self.store.conn.execute(
+                        "DELETE FROM deliveries WHERE message_id IN (SELECT id FROM messages WHERE board = ? AND channel = ?)",
+                        (self.store.board_name, self.active_channel),
+                    )
+                    self.store.conn.execute(
+                        "DELETE FROM dismissed_attentions WHERE message_id IN (SELECT id FROM messages WHERE board = ? AND channel = ?)",
+                        (self.store.board_name, self.active_channel),
+                    )
+                    self.store.conn.execute(
+                        "DELETE FROM messages WHERE board = ? AND channel = ?",
+                        (self.store.board_name, self.active_channel),
+                    )
+                self.scroll_offset = 0
+                self.follow = True
+                self.notice = f"cleared #{self.active_channel} on {self.store.board_name}"
+            else:
+                self.notice = "clear unavailable on remote store"
+            return True
         if cmd == "/roster":
             self.show_roster = not self.show_roster
             self.notice = f"roster {'shown' if self.show_roster else 'hidden'}"
@@ -2985,7 +3183,20 @@ class BoardTUI:
                 if ch == "\t" or ch == 9:
                     if items:
                         idx = self.popup_idx % len(items)
-                        self._apply_autocomplete(mode, prefix, items[idx][0])
+                        if mode == "mention" and self.mention_multi:
+                            chosen = " ".join(sorted(self.mention_multi)) + " "
+                            self._apply_autocomplete(mode, prefix, chosen)
+                            self.mention_multi.clear()
+                        else:
+                            self._apply_autocomplete(mode, prefix, items[idx][0])
+                    continue
+                if (ch == " " or ch == 32) and mode == "mention" and items and not self._in_paste:
+                    idx = self.popup_idx % len(items)
+                    handle = items[idx][0].strip()
+                    if handle in self.mention_multi:
+                        self.mention_multi.remove(handle)
+                    else:
+                        self.mention_multi.add(handle)
                     continue
                 if ch in (curses.KEY_UP, 16):  # Up / Ctrl-P
                     if items:
@@ -3019,6 +3230,28 @@ class BoardTUI:
                     self.popup_idx = 0
                     continue
                 if ch in ("\r", 13, curses.KEY_ENTER):
+                    if items and not self._in_paste:
+                        idx = self.popup_idx % len(items)
+                        if mode == "slash":
+                            cmd_str = items[idx][0].strip()
+                            if cmd_str in self._no_arg_slash:
+                                self.input_buf.clear()
+                                self.cursor_pos = 0
+                                self.popup_dismissed = False
+                                self.popup_idx = 0
+                                if not self._handle_slash(stdscr, cmd_str):
+                                    return
+                            else:
+                                self._apply_autocomplete("slash", prefix, items[idx][0])
+                            continue
+                        if mode == "mention":
+                            if self.mention_multi:
+                                chosen = " ".join(sorted(self.mention_multi)) + " "
+                                self._apply_autocomplete("mention", prefix, chosen)
+                                self.mention_multi.clear()
+                            else:
+                                self._apply_autocomplete("mention", prefix, items[idx][0])
+                            continue
                     line = "".join(self.input_buf).strip()
                     self.input_buf.clear()
                     self.cursor_pos = 0
@@ -3238,8 +3471,25 @@ class BoardTUI:
         name_palette = self.theme.get("names") or [self.theme["accent"]]
 
         def _sender_attr(name: str) -> int:
+            if not name_palette or len(name_palette) == 0:
+                return self.theme.get("accent", 0)
             idx = sum(ord(c) for c in name) % len(name_palette)
             return name_palette[idx]
+
+        def _highlight_mentions(text: str) -> list[tuple[str, int]]:
+            if "@" not in text:
+                return [(text, self.theme["normal"])]
+            segs: list[tuple[str, int]] = []
+            for part in re.split(r"(@[A-Za-z0-9_.-]+)", text):
+                if not part:
+                    continue
+                if part.startswith("@") and len(part) > 1:
+                    h_name = part[1:].lower()
+                    attr = self.theme["accent"] if h_name in ("all", "user", "human") else _sender_attr(h_name)
+                    segs.append((part, attr))
+                else:
+                    segs.append((part, self.theme["normal"]))
+            return segs
 
         # Each rendered row is a list of (text, attr) segments
         rendered: list[list[tuple[str, int]]] = []
@@ -3269,15 +3519,15 @@ class BoardTUI:
             if sev_s:
                 row0.append((sev_s, sev_attr))
             row0.append((colon, self.theme["dim"]))
-            row0.append((first_part, self.theme["normal"]))
+            row0.extend(_highlight_mentions(first_part))
             rendered.append(row0)
             cont_w = max(6, chunk_w - 2)
             for cont_seg in first_wrapped[1:]:
                 for sub_seg in wrap_line_by_width(cont_seg, cont_w):
-                    rendered.append([("  " + sub_seg, self.theme["normal"])])
+                    rendered.append([("  ", self.theme["normal"]), *_highlight_mentions(sub_seg)])
             for extra_line in body_lines[1:]:
                 for sub_seg in wrap_line_by_width(extra_line, cont_w):
-                    rendered.append([("  " + sub_seg, self.theme["normal"])])
+                    rendered.append([("  ", self.theme["normal"]), *_highlight_mentions(sub_seg)])
             if body_h >= 6 and m_idx < len(messages) - 1:
                 rendered.append([("", self.theme["normal"])])
 
@@ -3378,10 +3628,15 @@ class BoardTUI:
                         choices = self._parse_ask_choices(attn)
                         if choices:
                             cx = sx + 2
-                            for ci, opt in enumerate(choices[:4], start=1):
+                            btn_rows = 1
+                            for ci, opt in enumerate(choices[:6], start=1):
                                 btn = f"[{ci}]{opt[:8]}"
                                 if cx + len(btn) >= sx + sidebar_w:
-                                    break
+                                    if btn_rows >= 2 or ay + 1 >= status_y:
+                                        break
+                                    ay += 1
+                                    cx = sx + 2
+                                    btn_rows += 1
                                 safe_add(win, ay, cx, btn, self.theme["ok"] if ci == 1 else self.theme["accent"])
                                 self._click_regions.append((ay, cx, cx + len(btn) - 1, "attn_opt", f"/{ci}"))
                                 cx += len(btn) + 1
@@ -3389,6 +3644,25 @@ class BoardTUI:
                             safe_add(win, ay, sx + 2, "[ok]", self.theme["ok"])
                             self._click_regions.append((ay, sx + 2, sx + 5, "attn_ok", ""))
                             safe_add(win, ay, sx + 7, "/r", self.theme["dim"])
+                        ay += 1
+                    queue_top = ay + 1
+                else:
+                    queue_top = attn_top
+                if queue_top + 1 < status_y:
+                    q_attr = self.theme["warn"] if pending else self.theme["accent"]
+                    safe_add(win, queue_top, sx + 2, f"QUEUE ({len(pending)})", q_attr)
+                    self._click_regions.append((queue_top, sx + 2, sx + sidebar_w - 1, "open_queue", ""))
+                    if not pending:
+                        safe_add(win, queue_top + 1, sx + 2, "(empty)", self.theme["dim"])
+                    else:
+                        for qi, d in enumerate(pending[: max(0, status_y - queue_top - 1)]):
+                            qy = queue_top + 1 + qi
+                            q_msg = d.get("message_id", d.get("id", "?"))
+                            q_tgt = d.get("target", d.get("target_name", d.get("sender", "?")))
+                            q_st = d.get("status", "queued")
+                            q_lbl = f"#{q_msg}→@{q_tgt} [{q_st}]"
+                            safe_add(win, qy, sx + 2, q_lbl[: sidebar_w - 3], self.theme["dim"])
+                            self._click_regions.append((qy, sx + 2, sx + sidebar_w - 1, "open_queue", ""))
 
         # Floating upward autocomplete popup
         _, _, items = self._popup_items(members)
@@ -3487,7 +3761,7 @@ class BoardTUI:
 # ---------------------------------------------------------------------------
 
 def parse_cli_args(argv: list[str]) -> argparse.Namespace:
-    common = argparse.ArgumentParser(add_help=False)
+    common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     common.add_argument("--local", action="store_true", help="Scope board to ./.board/ in current directory")
     common.add_argument("--board", default="default", help="Board name (default: default)")
     common.add_argument("--db", default=None, help="Explicit SQLite database path")
@@ -3501,6 +3775,7 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="board",
         parents=[common],
+        allow_abbrev=False,
         description="Local SQLite multi-agent terminal message board, dispatcher, and TUI.",
     )
     parser.add_argument("--edit", action="store_true", help="Open micro SQLite viewer/editor TUI")
@@ -3517,7 +3792,7 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
     focus_grp.add_argument("--focus", action="store_true", default=False)
     focus_grp.add_argument("--no-focus", action="store_false", dest="focus")
 
-    p_reg = sub.add_parser("register", help="Register agent member on the board")
+    p_reg = sub.add_parser("register", allow_abbrev=False, help="Register agent member on the board")
     p_reg.add_argument("name", nargs="?", default=None)
     p_reg.add_argument("--role", default=None)
     p_reg.add_argument("--pane", default=None)

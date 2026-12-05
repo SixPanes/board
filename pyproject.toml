@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sixpanes-board"
-version = "0.1.1"
+version = "0.1.2"
 description = "Zero-dependency SQLite terminal message board, dispatcher, and TUI for multi-agent + human workflows."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,7 +14,7 @@ authors = [
 ]
 keywords = ["cli", "tui", "curses", "sqlite", "tmux", "herdr", "multi-agent", "hitl"]
 classifiers = [
-  "Development Status :: 4 - Beta",
+  "Development Status :: 3 - Alpha",
   "Environment :: Console :: Curses",
   "Intended Audience :: Developers",
   "Operating System :: POSIX :: Linux",
