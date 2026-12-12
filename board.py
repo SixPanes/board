@@ -92,6 +92,171 @@ def str_width(text: str) -> int:
     return sum(char_width(c) for c in text)
 
 
+def trunc_width(text: str, max_w: int) -> str:
+    """Truncate text to fit within max_w display columns (wide-char safe)."""
+    if max_w <= 0:
+        return ""
+    out: list[str] = []
+    cur_w = 0
+    for ch in text:
+        cw = char_width(ch)
+        if cur_w + cw > max_w:
+            break
+        out.append(ch)
+        cur_w += cw
+    return "".join(out)
+
+
+_ERR_MARKERS = (
+    "failed",
+    "error",
+    "unreachable",
+    "circuit open",
+    "circuit-open",
+    "unavailable",
+    "refused",
+    "timed out",
+    "timeout",
+    "offline",
+)
+_WARN_MARKERS = (
+    "deferred_typing",
+    "deferred",
+    "standby",
+    "unsent input",
+    "unsent draft",
+    "retrying",
+    "retry",
+    "backoff",
+    "warning",
+    "warn",
+    "blocked",
+    "queued",
+)
+_OK_MARKERS = (
+    "delivered",
+    ":sent",
+    ": sent",
+    "-> sent",
+    "ok",
+    "✓",
+)
+
+
+def delivery_severity(status: str, last_error: Optional[str] = None) -> str:
+    """Map a delivery status + optional error to strict semantic severity: err | warn | ok | dim."""
+    st = (status or "").strip().lower()
+    err = (last_error or "").strip().lower()
+    if st == "failed" or any(m in err for m in ("circuit open", "circuit-open", "unreachable", "failed", "error", "unavailable", "refused", "timed out")):
+        return "err"
+    if st in ("deferred_typing", "blocked", "queued", "standby", "retry", "retrying") or any(
+        m in err for m in ("unsent input", "unsent draft", "standby", "deferred", "retry", "blocked")
+    ):
+        return "warn"
+    if st in ("sent", "delivered", "ok"):
+        return "ok"
+    return "dim"
+
+
+def chat_line_severity(text: str, msg_severity: str = "info", kind: str = "post") -> str:
+    """Classify a chat/system/status line into strict semantic severity: err | warn | ok | normal.
+
+    Warnings, deferred/standby states, retries, and errors are NEVER classified as 'ok' (green).
+    """
+    sev = (msg_severity or "info").strip().lower()
+    knd = (kind or "post").strip().lower()
+    low = (text or "").lower()
+
+    if sev in ("alert", "error", "err"):
+        return "err"
+    if sev in ("warn", "warning"):
+        return "warn"
+
+    is_status_line = knd in ("system", "status", "delivery", "notice") or low.lstrip().startswith(("-> @", "posted #", "flushed:", "retried #"))
+    if not is_status_line:
+        return "normal"
+
+    if any(m in low for m in _ERR_MARKERS):
+        return "err"
+    if any(m in low for m in _WARN_MARKERS):
+        return "warn"
+    if any(m in low for m in _OK_MARKERS):
+        return "ok"
+    return "normal"
+
+
+def compute_sidebar_alerts(
+    members: list[dict[str, Any]],
+    pending: list[dict[str, Any]],
+    circuit_open_machines: Optional[set[str]] = None,
+) -> list[dict[str, Any]]:
+    """Aggregate deduplicated active sidebar alerts (red 'err' first, then amber 'warn').
+
+    Returns an empty list when no active issues exist so the sidebar ALERTS strip auto-collapses.
+    """
+    if circuit_open_machines is None:
+        circuit_open_machines = {
+            m.get("machine")
+            for m in members
+            if m.get("machine") and HerdrDriver.is_circuit_open(str(m["machine"]))
+        }
+    member_machine = {m["name"]: m.get("machine") for m in members if m.get("name")}
+
+    # Aggregate counts per (target, kind)
+    buckets: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _bump(severity: str, target: str, kind: str, label_tpl: str) -> None:
+        key = (target, kind)
+        rec = buckets.get(key)
+        if rec is None:
+            buckets[key] = {
+                "severity": severity,
+                "target": target,
+                "kind": kind,
+                "count": 1,
+                "label_tpl": label_tpl,
+            }
+        else:
+            rec["count"] += 1
+
+    for d in pending:
+        tgt = str(d.get("target_name") or d.get("target") or "?")
+        st = (d.get("status") or "").strip().lower()
+        err = (d.get("last_error") or "").strip().lower()
+        attempts = int(d.get("attempts") or 0)
+        mach = member_machine.get(tgt)
+
+        if st == "failed":
+            if any(m in err for m in ("circuit open", "circuit-open", "unreachable", "offline", "timed out", "refused")):
+                _bump("err", tgt, "unreachable", "✖ @{target} unreachable ({count})")
+            else:
+                _bump("err", tgt, "failed", "✖ @{target} failed ({count})")
+        elif mach and mach in circuit_open_machines and st in ("queued", "blocked", "deferred_typing"):
+            _bump("err", tgt, "unreachable", "✖ @{target} unreachable ({count})")
+        elif st == "blocked":
+            _bump("err", tgt, "blocked", "✖ @{target} blocked ({count})")
+        elif st == "deferred_typing":
+            _bump("warn", tgt, "unsent_draft", "⚠ @{target} unsent draft ({count})")
+        elif st == "queued" and (attempts > 0 or "retry" in err or "backoff" in err):
+            _bump("warn", tgt, "retry", "⚠ @{target} retrying ({count})")
+
+    alerts: list[dict[str, Any]] = []
+    for rec in buckets.values():
+        alerts.append(
+            {
+                "severity": rec["severity"],
+                "target": rec["target"],
+                "kind": rec["kind"],
+                "count": rec["count"],
+                "label": rec["label_tpl"].format(target=rec["target"], count=rec["count"]),
+            }
+        )
+
+    sev_rank = {"err": 0, "warn": 1}
+    alerts.sort(key=lambda a: (sev_rank.get(a["severity"], 9), a["target"].lower(), a["kind"]))
+    return alerts
+
+
 def wrap_line_by_width(text: str, max_w: int) -> list[str]:
     """Word-wrap a single line (no newlines) to fit within max_w display columns."""
     max_w = max(1, max_w)
@@ -3741,9 +3906,9 @@ class BoardTUI:
             idx = sum(ord(c) for c in name) % len(name_palette)
             return name_palette[idx]
 
-        def _highlight_mentions(text: str) -> list[tuple[str, int]]:
+        def _highlight_mentions(text: str, base_attr: int) -> list[tuple[str, int]]:
             if "@" not in text:
-                return [(text, self.theme["normal"])]
+                return [(text, base_attr)]
             segs: list[tuple[str, int]] = []
             for part in re.split(r"(@[A-Za-z0-9_.-]+)", text):
                 if not part:
@@ -3753,8 +3918,17 @@ class BoardTUI:
                     attr = self.theme["accent"] if h_name in ("all", "user", "human") else _sender_attr(h_name)
                     segs.append((part, attr))
                 else:
-                    segs.append((part, self.theme["normal"]))
+                    segs.append((part, base_attr))
             return segs
+
+        def _sev_theme_attr(level: str, fallback: str = "normal") -> int:
+            if level == "err":
+                return self.theme["err"]
+            if level == "warn":
+                return self.theme["warn"]
+            if level == "ok":
+                return self.theme["ok"]
+            return self.theme[fallback]
 
         # Each rendered row is a list of (text, attr) segments
         rendered: list[list[tuple[str, int]]] = []
@@ -3766,6 +3940,7 @@ class BoardTUI:
             re_s = f" ↩#{m['reply_to']}" if m.get("reply_to") else ""
             colon = ": "
             sev = (m.get("severity") or "info").lower()
+            msg_kind = (m.get("kind") or "post").lower()
             sev_s = f" [{sev.upper()}]" if sev in ("warn", "alert", "decision") else ""
             sev_attr = (
                 self.theme["err"] if sev == "alert" else self.theme["warn"] if sev == "warn" else self.theme["accent"]
@@ -3775,6 +3950,7 @@ class BoardTUI:
             first_avail = max(4, chunk_w - head_len)
             first_wrapped = wrap_line_by_width(body_lines[0], first_avail)
             first_part = first_wrapped[0] if first_wrapped else ""
+            first_line_attr = _sev_theme_attr(chat_line_severity(body_lines[0], msg_severity=sev, kind=msg_kind))
             row0: list[tuple[str, int]] = [
                 (meta, self.theme["dim"]),
                 (sender_s, _sender_attr(m["sender"])),
@@ -3784,15 +3960,16 @@ class BoardTUI:
             if sev_s:
                 row0.append((sev_s, sev_attr))
             row0.append((colon, self.theme["dim"]))
-            row0.extend(_highlight_mentions(first_part))
+            row0.extend(_highlight_mentions(first_part, first_line_attr))
             rendered.append(row0)
             cont_w = max(6, chunk_w - 2)
             for cont_seg in first_wrapped[1:]:
                 for sub_seg in wrap_line_by_width(cont_seg, cont_w):
-                    rendered.append([("  ", self.theme["normal"]), *_highlight_mentions(sub_seg)])
+                    rendered.append([("  ", self.theme["normal"]), *_highlight_mentions(sub_seg, first_line_attr)])
             for extra_line in body_lines[1:]:
+                extra_attr = _sev_theme_attr(chat_line_severity(extra_line, msg_severity=sev, kind=msg_kind))
                 for sub_seg in wrap_line_by_width(extra_line, cont_w):
-                    rendered.append([("  ", self.theme["normal"]), *_highlight_mentions(sub_seg)])
+                    rendered.append([("  ", self.theme["normal"]), *_highlight_mentions(sub_seg, extra_attr)])
             if body_h >= 6 and m_idx < len(messages) - 1:
                 rendered.append([("", self.theme["normal"])])
 
@@ -3822,7 +3999,7 @@ class BoardTUI:
                 safe_add(win, body_top + row_i, cx, seg_txt, seg_attr)
                 cx += str_width(seg_txt)
 
-        # Roster, Channels & Attention sidebar
+        # Pinned ALERTS, Roster, Channels, Attention & Queue sidebar
         if sidebar_w > 0:
             typing_counts: dict[str, int] = {}
             for d in pending:
@@ -3830,10 +4007,33 @@ class BoardTUI:
                     qt = d.get("target_name") or d.get("target") or ""
                     typing_counts[qt] = typing_counts.get(qt, 0) + 1
             sx = chat_w
+            inner_sw = max(4, sidebar_w - 3)
             for ry in range(body_top, status_y):
                 safe_add(win, ry, sx, "│", self.theme["dim"])
-            safe_add(win, body_top, sx + 2, f"ROSTER ({len(members)})", self.theme["accent"])
-            for idx, m in enumerate(members[: max(0, body_h - 1)]):
+
+            # Pinned ALERTS strip at the very top (auto-collapses to 0 lines when empty)
+            sidebar_alerts = compute_sidebar_alerts(members, pending)
+            roster_top = body_top
+            if sidebar_alerts and body_top + 1 < status_y:
+                has_err_alert = any(a["severity"] == "err" for a in sidebar_alerts)
+                hdr_attr = self.theme["err"] if has_err_alert else self.theme["warn"]
+                safe_add(win, body_top, sx + 2, trunc_width(f"ALERTS ({len(sidebar_alerts)})", inner_sw), hdr_attr)
+                self._click_regions.append((body_top, sx + 2, sx + sidebar_w - 1, "open_queue", ""))
+                max_alert_rows = min(len(sidebar_alerts), max(1, min(6, (status_y - body_top - 1))))
+                for ai, al in enumerate(sidebar_alerts[:max_alert_rows]):
+                    ay = body_top + 1 + ai
+                    if ay >= status_y:
+                        break
+                    al_attr = self.theme["err"] if al["severity"] == "err" else self.theme["warn"]
+                    safe_add(win, ay, sx + 2, trunc_width(al["label"], inner_sw), al_attr)
+                    self._click_regions.append((ay, sx + 2, sx + sidebar_w - 1, "open_queue", ""))
+                roster_top = body_top + 2 + max_alert_rows
+
+            roster_avail = max(0, status_y - roster_top - 1)
+            if roster_top < status_y:
+                safe_add(win, roster_top, sx + 2, trunc_width(f"ROSTER ({len(members)})", inner_sw), self.theme["accent"])
+            shown_members = min(len(members), roster_avail)
+            for idx, m in enumerate(members[:shown_members]):
                 st = m["status"]
                 t_cnt = typing_counts.get(m["name"], 0)
                 if t_cnt > 0:
@@ -3850,7 +4050,7 @@ class BoardTUI:
                         if st == "blocked"
                         else self.theme["dim"]
                     )
-                ry_m = body_top + 1 + idx
+                ry_m = roster_top + 1 + idx
                 safe_add(win, ry_m, sx + 2, glyph, g_attr)
                 is_sticky = m["name"] in self.sticky_targets
                 pfx_m = "*" if is_sticky else " "
@@ -3864,11 +4064,11 @@ class BoardTUI:
                     win,
                     ry_m,
                     sx + 3,
-                    label[: sidebar_w - 4],
+                    trunc_width(label, max(1, sidebar_w - 4)),
                     lbl_attr,
                 )
                 self._click_regions.append((ry_m, sx + 2, sx + sidebar_w - 1, "roster_toggle", m["name"]))
-            ch_top = body_top + 2 + min(len(members), max(0, body_h - 1))
+            ch_top = roster_top + 2 + shown_members
             if ch_top + 1 < status_y:
                 if messages:
                     self.channel_last_seen[self.active_channel] = max(
@@ -3929,8 +4129,9 @@ class BoardTUI:
                 else:
                     queue_top = attn_top
                 if queue_top + 1 < status_y:
-                    q_attr = self.theme["warn"] if pending else self.theme["accent"]
-                    safe_add(win, queue_top, sx + 2, f"QUEUE ({len(pending)})", q_attr)
+                    has_failed_q = any(delivery_severity(d.get("status", ""), d.get("last_error")) == "err" for d in pending)
+                    q_attr = self.theme["err"] if has_failed_q else (self.theme["warn"] if pending else self.theme["accent"])
+                    safe_add(win, queue_top, sx + 2, trunc_width(f"QUEUE ({len(pending)})", inner_sw), q_attr)
                     self._click_regions.append((queue_top, sx + 2, sx + sidebar_w - 1, "open_queue", ""))
                     if not pending:
                         safe_add(win, queue_top + 1, sx + 2, "(empty)", self.theme["dim"])
@@ -3940,13 +4141,13 @@ class BoardTUI:
                             q_msg = d.get("message_id", d.get("id", "?"))
                             q_tgt = d.get("target", d.get("target_name", d.get("sender", "?")))
                             q_st = d.get("status", "queued")
+                            q_sev = delivery_severity(q_st, d.get("last_error"))
                             if q_st == "deferred_typing":
                                 q_lbl = f"#{q_msg}→@{q_tgt} [typing]"
-                                q_row_attr = self.theme["warn"]
                             else:
                                 q_lbl = f"#{q_msg}→@{q_tgt} [{q_st}]"
-                                q_row_attr = self.theme["dim"]
-                            safe_add(win, qy, sx + 2, q_lbl[: sidebar_w - 3], q_row_attr)
+                            q_row_attr = _sev_theme_attr(q_sev, fallback="dim")
+                            safe_add(win, qy, sx + 2, trunc_width(q_lbl, inner_sw), q_row_attr)
                             self._click_regions.append((qy, sx + 2, sx + sidebar_w - 1, "open_queue", ""))
 
         # Floating upward autocomplete popup
@@ -4014,7 +4215,9 @@ class BoardTUI:
             st_s = " to:" + ",".join(f"@{t}" for t in self.sticky_targets) + " "
             safe_add(win, status_y, 2, st_s[: max(0, w - 4)], self.theme["ok"])
         elif self.notice:
-            safe_add(win, status_y, 2, f" {self.notice} "[: max(0, w - 4)], self.theme["accent"])
+            notice_sev = chat_line_severity(self.notice, kind="status")
+            notice_attr = _sev_theme_attr(notice_sev, fallback="accent")
+            safe_add(win, status_y, 2, trunc_width(f" {self.notice} ", max(0, w - 4)), notice_attr)
         for li, line_txt in enumerate(vis_input):
             pfx = "> " if (li == 0 and len(input_lines) <= max_input_h) else "  "
             if li == 0 and len(input_lines) > max_input_h:

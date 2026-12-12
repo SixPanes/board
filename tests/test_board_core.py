@@ -403,6 +403,105 @@ class TestBoardCore(unittest.TestCase):
         sent_n, rem_n = dispatcher.flush_once(now=time.time() + 25.0)
         self.assertEqual((sent_n, rem_n), (1, 0))
 
+    def test_semantic_severity_and_sidebar_alerts(self) -> None:
+        # 1. Strict semantic severity mapping (warnings/deferred/errors NEVER 'ok')
+        self.assertEqual(board.delivery_severity("sent"), "ok")
+        self.assertEqual(board.delivery_severity("deferred_typing", "unsent input in pane"), "warn")
+        self.assertEqual(board.delivery_severity("queued", "retry backoff"), "warn")
+        self.assertEqual(board.delivery_severity("failed", "pane missing"), "err")
+        self.assertEqual(board.delivery_severity("queued", "circuit open for offline machine 'box'"), "err")
+
+        self.assertEqual(board.chat_line_severity("posted #1 (@a:sent)", kind="status"), "ok")
+        self.assertEqual(board.chat_line_severity("posted #2 (@a:sent, @b:deferred_typing)", kind="status"), "warn")
+        self.assertEqual(board.chat_line_severity("posted #3 (@a:sent, @b:failed)", kind="status"), "err")
+        self.assertEqual(board.chat_line_severity("-> @worker: deferred (unsent input in pane)"), "warn")
+        self.assertEqual(board.chat_line_severity("-> @worker: failed (unreachable)"), "err")
+        self.assertEqual(board.chat_line_severity("disk warning", msg_severity="warn"), "warn")
+        self.assertEqual(board.chat_line_severity("node down", msg_severity="alert"), "err")
+        self.assertEqual(board.chat_line_severity("normal chat message"), "normal")
+
+        # 2. Sidebar alert aggregation, deduplication, ordering, and auto-collapse
+        members = [
+            {"name": "alpha", "status": "idle", "machine": None, "role": "dev"},
+            {"name": "beta", "status": "idle", "machine": "remote-box", "role": "ops"},
+        ]
+        # Auto-collapses to [] when empty
+        self.assertEqual(board.compute_sidebar_alerts(members, [], circuit_open_machines=set()), [])
+
+        pending = [
+            {"id": 1, "message_id": 10, "target_name": "alpha", "status": "deferred_typing", "attempts": 0, "last_error": "unsent input in pane"},
+            {"id": 2, "message_id": 11, "target_name": "alpha", "status": "deferred_typing", "attempts": 0, "last_error": "unsent input in pane"},
+            {"id": 3, "message_id": 12, "target_name": "alpha", "status": "queued", "attempts": 2, "last_error": "retrying"},
+            {"id": 4, "message_id": 13, "target_name": "beta", "status": "queued", "attempts": 0, "last_error": None},
+            {"id": 5, "message_id": 14, "target_name": "gamma", "status": "failed", "attempts": 1, "last_error": "pane missing"},
+        ]
+        alerts = board.compute_sidebar_alerts(members, pending, circuit_open_machines={"remote-box"})
+        # Red ('err') alerts come before amber ('warn') alerts
+        self.assertEqual([a["severity"] for a in alerts], ["err", "err", "warn", "warn"])
+        by_key = {(a["target"], a["kind"]): a for a in alerts}
+        self.assertEqual(by_key[("alpha", "unsent_draft")]["count"], 2)
+        self.assertIn("⚠ @alpha unsent draft (2)", by_key[("alpha", "unsent_draft")]["label"])
+        self.assertEqual(by_key[("alpha", "retry")]["count"], 1)
+        self.assertEqual(by_key[("beta", "unreachable")]["severity"], "err")
+        self.assertEqual(by_key[("gamma", "failed")]["severity"], "err")
+
+        # 3. Headless BoardTUI._draw() pinned ALERTS strip, auto-collapse, and semantic colors
+        class _RecWin:
+            def __init__(self, h: int, w: int) -> None:
+                self.h, self.w = h, w
+                self.calls: list[tuple[int, int, str, int]] = []
+
+            def getmaxyx(self) -> tuple[int, int]:
+                return self.h, self.w
+
+            def addstr(self, y: int, x: int, s: str, attr: int = 0) -> None:
+                self.calls.append((y, x, s, attr))
+
+            def addnstr(self, y: int, x: int, s: str, n: int, attr: int = 0) -> None:
+                self.calls.append((y, x, s[:n], attr))
+
+            def move(self, y: int, x: int) -> None:
+                pass
+
+        theme = {"accent": 1, "ok": 2, "warn": 3, "err": 4, "dim": 5, "sel": 6, "normal": 7, "names": [8]}
+        drv = board.StandaloneDriver()
+        disp = board.Dispatcher(self.store, drv, local=True, db_path=str(self.db_file))
+        tui = board.BoardTUI(self.store, disp, drv, theme, "local", sender="human")
+        tui.notice = "posted #10 (@alpha:deferred_typing)"
+
+        msgs = [
+            {"id": 10, "ts": time.time(), "sender": "sys", "body": "-> @alpha: deferred (unsent input in pane)", "severity": "warn", "kind": "system", "reply_to": None},
+            {"id": 11, "ts": time.time(), "sender": "sys", "body": "-> @gamma: failed (pane missing)", "severity": "alert", "kind": "system", "reply_to": None},
+        ]
+        win1 = _RecWin(30, 100)
+        tui._draw(win1, 30, 100, members, msgs, pending[:2])
+
+        # ALERTS pinned at y == 2 (above ROSTER) in warn color, and notice in warn color (never ok)
+        alert_hdr = [c for c in win1.calls if "ALERTS (1)" in c[2]]
+        roster_hdr = [c for c in win1.calls if "ROSTER (" in c[2]]
+        self.assertEqual(len(alert_hdr), 1)
+        self.assertEqual(len(roster_hdr), 1)
+        self.assertEqual(alert_hdr[0][0], 2)
+        self.assertEqual(alert_hdr[0][3], theme["warn"])
+        self.assertGreater(roster_hdr[0][0], alert_hdr[0][0])
+
+        notice_calls = [c for c in win1.calls if "deferred_typing" in c[2]]
+        self.assertTrue(notice_calls)
+        self.assertEqual(notice_calls[0][3], theme["warn"])
+
+        warn_chat = [c for c in win1.calls if "unsent input in pane" in c[2]]
+        err_chat = [c for c in win1.calls if "pane missing" in c[2]]
+        self.assertTrue(warn_chat and all(c[3] == theme["warn"] for c in warn_chat))
+        self.assertTrue(err_chat and all(c[3] == theme["err"] for c in err_chat))
+
+        # Auto-collapse to 0 lines when pending alerts clear -> ROSTER moves back to y == 2
+        win2 = _RecWin(30, 100)
+        tui._draw(win2, 30, 100, members, msgs, [])
+        self.assertEqual([c for c in win2.calls if "ALERTS (" in c[2]], [])
+        roster_hdr2 = [c for c in win2.calls if "ROSTER (" in c[2]]
+        self.assertEqual(len(roster_hdr2), 1)
+        self.assertEqual(roster_hdr2[0][0], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
