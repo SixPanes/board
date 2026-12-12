@@ -1517,10 +1517,20 @@ def pane_has_unsent_input(visible_text: str) -> bool:
     return False
 
 
+def adaptive_flush_interval(wait_elapsed_s: float) -> float:
+    """Return adaptive _flush poll interval: 1s (<60s), 3s (60-300s), 5s (>=300s)."""
+    if wait_elapsed_s < 60.0:
+        return 1.0
+    if wait_elapsed_s < 300.0:
+        return 3.0
+    return 5.0
+
+
 class Dispatcher:
     """Routes @mentions to idle/working/blocked Herdr agents and manages queued batch flushes."""
 
     TYPING_ALERT_GRACE_S: float = 15.0
+    REMOTE_OFFLINE_FAIL_S: float = 300.0
 
     def __init__(self, store: BoardStore, herdr: HerdrClient, local: bool, db_path: Optional[str]) -> None:
         self.store = store
@@ -1582,9 +1592,91 @@ class Dispatcher:
     def _clear_typing_standby(self, target_name: str) -> None:
         state = self._load_standby_state()
         key = f"{self.store.board_name}:{target_name}"
+        off_key = f"offline:{self.store.board_name}:{target_name}"
+        changed = False
         if key in state:
             state.pop(key, None)
+            changed = True
+        if off_key in state:
+            state.pop(off_key, None)
+            changed = True
+        if changed:
             self._save_standby_state(state)
+
+    def _record_remote_offline(self, target_name: str, now: Optional[float] = None) -> float:
+        """Record first_seen timestamp for an offline remote target and return elapsed seconds."""
+        ts = time.time() if now is None else now
+        state = self._load_standby_state()
+        off_key = f"offline:{self.store.board_name}:{target_name}"
+        entry = state.get(off_key)
+        if not isinstance(entry, dict) or "first_seen" not in entry:
+            state[off_key] = {"first_seen": ts}
+            self._save_standby_state(state)
+            return 0.0
+        return max(0.0, ts - float(entry["first_seen"]))
+
+    def _notify_sender_delivery_failed(
+        self,
+        msg: Optional[dict[str, Any]],
+        target_name: str,
+        reason: str,
+        agents: Optional[list[dict[str, Any]]] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Emit ONE loop-safe continuation notice back to the original sender on terminal failure."""
+        if not msg:
+            return None
+        msg_kind = str(msg.get("kind") or "").lower()
+        orig_sender = str(msg.get("sender") or "").lstrip("@").strip()
+        orig_body = str(msg.get("body") or "")
+        # Strict loop guard: never recurse on failure notices or board/system messages
+        if (
+            msg_kind == "delivery_failed"
+            or orig_sender.lower() in ("", "board", "system")
+            or orig_body.startswith("[board] delivery failed:")
+        ):
+            return None
+
+        notice_body = f"[board] delivery failed: #{msg['id']} could not reach @{target_name} ({reason})"
+        notice_msg = self.store.post_message(
+            sender="board",
+            body=notice_body,
+            kind="delivery_failed",
+            reply_to=msg["id"],
+            mentions=[],
+            channel=msg.get("channel") or "general",
+            severity="alert",
+        )
+
+        # If original sender is human, log + desktop/herdr notify without pane injection
+        if orig_sender.lower() in get_human_handles():
+            self.herdr.notify(f"board: delivery failed -> @{target_name}", notice_body)
+            return notice_msg
+
+        # If original sender is a registered non-human agent (and not the failed target itself), notify once
+        m_sender = self.store.get_member(orig_sender)
+        if m_sender is None or orig_sender.lower() == target_name.lower() or not self.herdr.enabled:
+            return notice_msg
+
+        eff_agents = agents if agents is not None else self.herdr.agent_list()
+        s_name, s_target, s_status = self._resolve_target(orig_sender, eff_agents)
+        if not s_target:
+            return notice_msg
+        s_machine = (m_sender.get("machine") or None) if m_sender else None
+        if s_status in ("idle", "done"):
+            s_pane = self._resolve_pane_id(orig_sender, eff_agents, m_sender)
+            if not self._pane_has_unsent_input(s_pane, s_target, machine=s_machine):
+                env = build_envelope(notice_msg, s_name)
+                ok, err = self.herdr.agent_prompt(s_target, env, machine=s_machine)
+                self.store.create_delivery(
+                    notice_msg["id"],
+                    s_name,
+                    status="sent" if ok else "failed",
+                    attempts=1,
+                    last_error=None if ok else err,
+                )
+                return notice_msg
+        self.store.create_delivery(notice_msg["id"], s_name, status="queued", attempts=0)
+        return notice_msg
 
     def _resolve_pane_id(
         self,
@@ -1776,6 +1868,7 @@ class Dispatcher:
                 rec = self.store.create_delivery(
                     msg["id"], t_name, status="failed", attempts=0, last_error="target not found in members or live agents"
                 )
+                self._notify_sender_delivery_failed(msg, t_name, "target not found in members or live agents", agents=agents)
                 results.append(rec)
                 continue
 
@@ -1821,6 +1914,8 @@ class Dispatcher:
                     attempts=1,
                     last_error=None if ok else err,
                 )
+                if not ok:
+                    self._notify_sender_delivery_failed(msg, t_name, err or "delivery failed", agents=agents)
                 results.append(rec)
                 continue
 
@@ -1856,7 +1951,24 @@ class Dispatcher:
             if not herdr_target:
                 for d in d_list:
                     self.store.update_delivery(d["id"], "failed", inc_attempt=False, last_error="target unavailable")
+                    self._notify_sender_delivery_failed(
+                        self.store.get_message(d["message_id"]), t_name, "target unavailable", agents=agents
+                    )
                 self._clear_typing_standby(t_name)
+                continue
+
+            if t_machine and (status == "offline" or HerdrDriver.is_circuit_open(t_machine)):
+                offline_elapsed = self._record_remote_offline(t_name, now=now)
+                if offline_elapsed > self.REMOTE_OFFLINE_FAIL_S:
+                    reason = f"remote machine '{t_machine}' offline/unreachable (>{int(self.REMOTE_OFFLINE_FAIL_S)}s)"
+                    for d in d_list:
+                        self.store.update_delivery(d["id"], "failed", inc_attempt=False, last_error=reason)
+                        self._notify_sender_delivery_failed(
+                            self.store.get_message(d["message_id"]), t_name, reason, agents=agents
+                        )
+                    self._clear_typing_standby(t_name)
+                    continue
+                remaining += len(d_list)
                 continue
 
             if status == "blocked":
@@ -1901,26 +2013,42 @@ class Dispatcher:
                         sent += 1
                     else:
                         self.store.update_delivery(d["id"], "failed", inc_attempt=True, last_error=err)
+                        self._notify_sender_delivery_failed(
+                            self.store.get_message(d["message_id"]), t_name, err or "delivery failed", agents=agents
+                        )
                 continue
 
             remaining += len(d_list)
 
         return sent, remaining
 
-    def run_flush_daemon(self, max_wait_s: float = 300.0) -> int:
-        """Self-exiting background queue drainer guarded by pump.lock."""
+    def run_flush_daemon(self, max_wait_s: Optional[float] = None) -> int:
+        """Adaptive self-exiting background queue drainer guarded by pump.lock.
+
+        Waits indefinitely while remaining > 0 (unless max_wait_s is set), using
+        adaptive sleep intervals (1s -> 3s -> 5s, reset to 1s whenever sent > 0).
+        """
         with open(self.store.lock_file, "w", encoding="utf-8") as lock_fp:
             try:
                 fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return 0
 
-            deadline = time.monotonic() + max_wait_s
-            while time.monotonic() < deadline:
-                _, remaining = self.flush_once()
+            start = time.monotonic()
+            wait_since = start
+            deadline = (start + max_wait_s) if max_wait_s is not None else None
+            while deadline is None or time.monotonic() < deadline:
+                sent, remaining = self.flush_once()
                 if remaining == 0:
                     break
-                time.sleep(1.0)
+                now_m = time.monotonic()
+                if sent > 0:
+                    wait_since = now_m
+                sleep_s = adaptive_flush_interval(now_m - wait_since)
+                if deadline is not None:
+                    sleep_s = min(sleep_s, max(0.0, deadline - now_m))
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
         return 0
 
 
@@ -2907,6 +3035,24 @@ class EditViewerTUI:
             return f"d#{row['id']:<4} m#{row['message_id']:<4} -> @{row['target_name']:<12} {row['status']:<9} att={row['attempts']} {row.get('last_error') or ''}"
         return f"@{row['name']:<14} {row['status']:<8} pane={row.get('pane_id') or '-':<7} {row.get('role') or ''}"
 
+    def _maybe_ensure_flush(self, pending: list[dict[str, Any]], now: Optional[float] = None) -> bool:
+        """Throttled non-blocking watchdog: ensure background _flush runs when pending deliveries exist."""
+        if not self.herdr.enabled:
+            return False
+        has_actionable = any(
+            d.get("status") in ("queued", "blocked", "deferred_typing") for d in pending
+        )
+        if not has_actionable:
+            return False
+        ts = time.monotonic() if now is None else now
+        if self._last_flush_kick > 0.0 and (ts - self._last_flush_kick) < self.FLUSH_WATCHDOG_INTERVAL_S:
+            return False
+        if hasattr(self.dispatcher, "spawn_background_flush"):
+            self.dispatcher.spawn_background_flush()
+            self._last_flush_kick = ts
+            return True
+        return False
+
     def run(self, stdscr: curses.window) -> None:
         stdscr.nodelay(True)
         stdscr.keypad(True)
@@ -3059,6 +3205,8 @@ class EditViewerTUI:
 # ---------------------------------------------------------------------------
 
 class BoardTUI:
+    FLUSH_WATCHDOG_INTERVAL_S: float = 5.0
+
     def __init__(
         self,
         store: BoardStore,
@@ -3081,6 +3229,7 @@ class BoardTUI:
         self.to_picker_open = False
         self.to_picker_idx = 0
         self.last_beeped_id = 0
+        self._last_flush_kick: float = 0.0
         self._click_regions: list[tuple[int, int, int, str, str]] = []  # (y, x1, x2, kind, val)
         self.channel_last_seen: dict[str, int] = {}
         self.scroll_offset = 0
@@ -3404,6 +3553,24 @@ class BoardTUI:
         self.notice = f"unknown command: {cmd}"
         return True
 
+    def _maybe_ensure_flush(self, pending: list[dict[str, Any]], now: Optional[float] = None) -> bool:
+        """Throttled non-blocking watchdog: ensure background _flush runs when pending deliveries exist."""
+        if not self.herdr.enabled:
+            return False
+        has_actionable = any(
+            d.get("status") in ("queued", "blocked", "deferred_typing") for d in pending
+        )
+        if not has_actionable:
+            return False
+        ts = time.monotonic() if now is None else now
+        if self._last_flush_kick > 0.0 and (ts - self._last_flush_kick) < self.FLUSH_WATCHDOG_INTERVAL_S:
+            return False
+        if hasattr(self.dispatcher, "spawn_background_flush"):
+            self.dispatcher.spawn_background_flush()
+            self._last_flush_kick = ts
+            return True
+        return False
+
     def run(self, stdscr: curses.window) -> None:
         try:
             curses.set_escdelay(25)
@@ -3475,6 +3642,8 @@ class BoardTUI:
                     max_scroll = self._draw(stdscr, h, w, members, messages, pending)
                     stdscr.refresh()
                     dirty = False
+
+                self._maybe_ensure_flush(pending, now=now)
 
                 ch = read_key(stdscr)
                 if ch == -1:
@@ -4012,20 +4181,24 @@ class BoardTUI:
                 safe_add(win, ry, sx, "│", self.theme["dim"])
 
             # Pinned ALERTS strip at the very top (auto-collapses to 0 lines when empty)
+            # ALL pinned ALERTS render in RED (err) to visually stand out from amber (warn) QUEUE.
             sidebar_alerts = compute_sidebar_alerts(members, pending)
             roster_top = body_top
             if sidebar_alerts and body_top + 1 < status_y:
-                has_err_alert = any(a["severity"] == "err" for a in sidebar_alerts)
-                hdr_attr = self.theme["err"] if has_err_alert else self.theme["warn"]
-                safe_add(win, body_top, sx + 2, trunc_width(f"ALERTS ({len(sidebar_alerts)})", inner_sw), hdr_attr)
+                safe_add(
+                    win,
+                    body_top,
+                    sx + 2,
+                    trunc_width(f"ALERTS ({len(sidebar_alerts)})", inner_sw),
+                    self.theme["err"],
+                )
                 self._click_regions.append((body_top, sx + 2, sx + sidebar_w - 1, "open_queue", ""))
                 max_alert_rows = min(len(sidebar_alerts), max(1, min(6, (status_y - body_top - 1))))
                 for ai, al in enumerate(sidebar_alerts[:max_alert_rows]):
                     ay = body_top + 1 + ai
                     if ay >= status_y:
                         break
-                    al_attr = self.theme["err"] if al["severity"] == "err" else self.theme["warn"]
-                    safe_add(win, ay, sx + 2, trunc_width(al["label"], inner_sw), al_attr)
+                    safe_add(win, ay, sx + 2, trunc_width(al["label"], inner_sw), self.theme["err"])
                     self._click_regions.append((ay, sx + 2, sx + sidebar_w - 1, "open_queue", ""))
                 roster_top = body_top + 2 + max_alert_rows
 

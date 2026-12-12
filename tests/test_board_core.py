@@ -476,13 +476,18 @@ class TestBoardCore(unittest.TestCase):
         win1 = _RecWin(30, 100)
         tui._draw(win1, 30, 100, members, msgs, pending[:2])
 
-        # ALERTS pinned at y == 2 (above ROSTER) in warn color, and notice in warn color (never ok)
+        # ALERTS pinned at y == 2 (above ROSTER) in RED (err), while QUEUE items stay amber (warn)
         alert_hdr = [c for c in win1.calls if "ALERTS (1)" in c[2]]
+        alert_row = [c for c in win1.calls if "unsent draft" in c[2]]
+        queue_row = [c for c in win1.calls if "[typing]" in c[2]]
         roster_hdr = [c for c in win1.calls if "ROSTER (" in c[2]]
         self.assertEqual(len(alert_hdr), 1)
+        self.assertEqual(len(alert_row), 1)
         self.assertEqual(len(roster_hdr), 1)
         self.assertEqual(alert_hdr[0][0], 2)
-        self.assertEqual(alert_hdr[0][3], theme["warn"])
+        self.assertEqual(alert_hdr[0][3], theme["err"])
+        self.assertEqual(alert_row[0][3], theme["err"])
+        self.assertTrue(queue_row and all(c[3] == theme["warn"] for c in queue_row))
         self.assertGreater(roster_hdr[0][0], alert_hdr[0][0])
 
         notice_calls = [c for c in win1.calls if "deferred_typing" in c[2]]
@@ -501,6 +506,104 @@ class TestBoardCore(unittest.TestCase):
         roster_hdr2 = [c for c in win2.calls if "ROSTER (" in c[2]]
         self.assertEqual(len(roster_hdr2), 1)
         self.assertEqual(roster_hdr2[0][0], 2)
+
+    def test_adaptive_flush_watchdog_and_loop_safe_failure_notice(self) -> None:
+        # 1. Adaptive backoff schedule: 1s (<60s), 3s (60..300s), 5s (>=300s)
+        self.assertEqual(board.adaptive_flush_interval(0.0), 1.0)
+        self.assertEqual(board.adaptive_flush_interval(59.9), 1.0)
+        self.assertEqual(board.adaptive_flush_interval(60.0), 3.0)
+        self.assertEqual(board.adaptive_flush_interval(299.9), 3.0)
+        self.assertEqual(board.adaptive_flush_interval(300.0), 5.0)
+        self.assertEqual(board.adaptive_flush_interval(3600.0), 5.0)
+
+        # 2. TUI refresh watchdog spawns background flush when pending > 0 (throttled every 5s)
+        class _EnabledDrv(board.StandaloneDriver):
+            @property
+            def enabled(self) -> bool:
+                return True
+
+        drv = _EnabledDrv()
+        disp = board.Dispatcher(self.store, drv, local=True, db_path=str(self.db_file))
+        kicks: list[int] = []
+        disp.spawn_background_flush = lambda: kicks.append(1)  # type: ignore[method-assign]
+        theme = {"accent": 1, "ok": 2, "warn": 3, "err": 4, "dim": 5, "sel": 6, "normal": 7, "names": [8]}
+        tui = board.BoardTUI(self.store, disp, drv, theme, "local", sender="human")
+
+        # Empty pending -> no kick
+        self.assertFalse(tui._maybe_ensure_flush([], now=100.0))
+        self.assertEqual(len(kicks), 0)
+        # Actionable pending -> kicks once, then throttled until +5s
+        pend = [{"id": 1, "status": "deferred_typing"}]
+        self.assertTrue(tui._maybe_ensure_flush(pend, now=100.0))
+        self.assertFalse(tui._maybe_ensure_flush(pend, now=103.0))
+        self.assertTrue(tui._maybe_ensure_flush(pend, now=105.0))
+        self.assertEqual(len(kicks), 2)
+
+        # 3. Loop-safe sender continuation on terminal failure (no recursion even when sender is also unavailable)
+        class _FailDrv:
+            enabled = True
+
+            def __init__(self) -> None:
+                self.agents: list[dict[str, object]] = [
+                    {"name": "alice", "pane_id": "w1:p1", "agent_status": "idle"},
+                ]
+                self.prompted: list[tuple[str, str]] = []
+                self.notified: list[tuple[str, str]] = []
+
+            def agent_list(self, machine=None):
+                return list(self.agents) if not machine else []
+
+            def pane_get(self, pane_id: str, machine=None):
+                return None
+
+            def agent_prompt(self, target: str, text: str, machine=None):
+                self.prompted.append((target, text))
+                return True, ""
+
+            def notify(self, title: str, body: str) -> None:
+                self.notified.append((title, body))
+
+        fdrv = _FailDrv()
+        fdisp = board.Dispatcher(self.store, fdrv, local=True, db_path=str(self.db_file))
+        fdisp.spawn_background_flush = lambda: None  # type: ignore[method-assign]
+        self.store.register_member("alice", pane_id="w1:p1")
+        self.store.register_member("ghost", pane_id=None)
+
+        # Case A: alice -> ghost (unavailable) -> alice receives ONE failure continuation notice
+        msg_a = self.store.post_message(sender="alice", body="@ghost status?")
+        res_a = fdisp.dispatch_message(msg_a)
+        self.assertEqual(res_a[0]["status"], "failed")
+        self.assertEqual(len(fdrv.prompted), 1)
+        self.assertEqual(fdrv.prompted[0][0], "alice")
+        self.assertIn("[board] delivery failed:", fdrv.prompted[0][1])
+        self.assertIn("@ghost", fdrv.prompted[0][1])
+
+        # Case B: Both sender ('gone_sender') and target ('ghost') unavailable -> NO infinite recursion
+        self.store.register_member("gone_sender", pane_id=None)
+        fdrv.agents = []
+        msg_b = self.store.post_message(sender="gone_sender", body="@ghost hello")
+        res_b = fdisp.dispatch_message(msg_b)
+        self.assertEqual(res_b[0]["status"], "failed")
+        fail_msgs = [m for m in self.store.read_messages(limit=50) if m.get("kind") == "delivery_failed" and m.get("reply_to") == msg_b["id"]]
+        self.assertEqual(len(fail_msgs), 1)
+        # Calling _notify_sender_delivery_failed on a delivery_failed message itself is a strict no-op
+        self.assertIsNone(fdisp._notify_sender_delivery_failed(fail_msgs[0], "gone_sender", "still gone"))
+
+        # Case C: Remote machine offline/circuit-open > 300s -> waits before 300s, fails + notifies once after > 300s
+        self.store.register_member("mac_box", pane_id="w9:p1", machine="remote-mac", status="offline")
+        board.HerdrDriver._trip_circuit("remote-mac")
+        try:
+            msg_c = self.store.post_message(sender="human", body="@mac_box run check")
+            self.store.create_delivery(msg_c["id"], "mac_box", status="queued", attempts=0)
+            t0 = time.time()
+            # At t0 and t0+120s -> still waiting (remaining=1)
+            self.assertEqual(fdisp.flush_once(now=t0), (0, 1))
+            self.assertEqual(fdisp.flush_once(now=t0 + 120.0), (0, 1))
+            # Past 300s -> terminal failure + human desktop/herdr notify, remaining=0
+            self.assertEqual(fdisp.flush_once(now=t0 + 305.0), (0, 0))
+            self.assertTrue(any("mac_box" in t for t, _ in fdrv.notified))
+        finally:
+            board.HerdrDriver.reset_circuit("remote-mac")
 
 
 if __name__ == "__main__":
