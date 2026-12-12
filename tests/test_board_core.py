@@ -286,6 +286,123 @@ class TestBoardCore(unittest.TestCase):
                 f"subcommand '{sub}' missing from board --skill output",
             )
 
+    def test_empty_prompt_guard_parser(self) -> None:
+        rule = "─" * 40
+        # Empty prompt boxes -> clear
+        self.assertFalse(board.pane_has_unsent_input(f"output line\n{rule}\n>\n{rule}\nesc to cancel"))
+        self.assertFalse(board.pane_has_unsent_input(f"output line\n{rule}\n>   \n{rule}\nstatus"))
+        self.assertFalse(board.pane_has_unsent_input(f"output line\n{rule}\n›\n{rule}\nstatus"))
+        self.assertFalse(board.pane_has_unsent_input(f"{rule}\n│ > │\n{rule}"))
+        # Stray single letter -> unsent input
+        self.assertTrue(board.pane_has_unsent_input(f"output\n{rule}\n> a\n{rule}\nesc to cancel"))
+        self.assertTrue(board.pane_has_unsent_input(f"output\n{rule}\n› x\n{rule}\nstatus"))
+        self.assertTrue(board.pane_has_unsent_input(f"{rule}\n│ > k │\n{rule}"))
+        # Multi-line draft -> unsent input
+        self.assertTrue(board.pane_has_unsent_input(f"output\n{rule}\n> first line\n  second line\n{rule}\nstatus"))
+        self.assertTrue(board.pane_has_unsent_input(f"output\n{rule}\n>\n  continuation draft\n{rule}\nstatus"))
+        # Graceful degradation on empty / plain shell output
+        self.assertFalse(board.pane_has_unsent_input(""))
+        self.assertFalse(board.pane_has_unsent_input("user@host:~/Work$ ls -la\nREADME.md\n"))
+
+    def test_empty_prompt_guard_defer_recover_and_debounced_alert(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        rule = "─" * 40
+
+        class _FakePromptDriver:
+            enabled = True
+
+            def __init__(self) -> None:
+                self.visible: dict[str, tuple[bool, str]] = {}
+                self.prompted: list[tuple[str, str]] = []
+                self.notified: list[tuple[str, str]] = []
+
+            def agent_list(self, machine=None):
+                return [{"name": "worker", "pane_id": "w1:p2", "agent_status": "idle"}]
+
+            def pane_get(self, pane_id: str, machine=None):
+                return None
+
+            def pane_read_visible(self, target: str, lines: int = 12, machine=None):
+                return self.visible.get(target, (False, "unconfigured"))
+
+            def agent_prompt(self, target: str, text: str, machine=None):
+                self.prompted.append((target, text))
+                return True, ""
+
+            def notify(self, title: str, body: str) -> None:
+                self.notified.append((title, body))
+
+        self.store.register_member("worker", pane_id="w1:p2", role="dev")
+        drv = _FakePromptDriver()
+        dispatcher = board.Dispatcher(self.store, drv, local=True, db_path=str(self.db_file))
+        dispatcher.spawn_background_flush = lambda: None  # type: ignore[method-assign]
+
+        # 1. Empty prompt -> delivers immediately
+        drv.visible["w1:p2"] = (True, f"{rule}\n>\n{rule}\nstatus")
+        m1 = self.store.post_message(sender="coord", body="@worker ping 1")
+        d1 = dispatcher.dispatch_message(m1)
+        self.assertEqual(len(d1), 1)
+        self.assertEqual(d1[0]["status"], "sent")
+        self.assertEqual(len(drv.prompted), 1)
+
+        # 2. Stray letter '> a' -> defers without injecting or spamming alert
+        drv.visible["w1:p2"] = (True, f"{rule}\n> a\n{rule}\nstatus")
+        m2 = self.store.post_message(sender="coord", body="@worker ping 2")
+        d2 = dispatcher.dispatch_message(m2)
+        self.assertEqual(len(d2), 1)
+        self.assertEqual(d2[0]["status"], "deferred_typing")
+        self.assertEqual(len(drv.prompted), 1)
+        self.assertEqual(len(drv.notified), 0)
+
+        # 3. Multi-line draft -> also defers; CLI members surfaces standby state
+        drv.visible["w1:p2"] = (True, f"{rule}\n> draft line 1\n  draft line 2\n{rule}\nstatus")
+        m3 = self.store.post_message(sender="coord", body="@worker ping 3")
+        d3 = dispatcher.dispatch_message(m3)
+        self.assertEqual(d3[0]["status"], "deferred_typing")
+        self.assertEqual(len(drv.prompted), 1)
+
+        buf = io.StringIO()
+        ns = type("Args", (), {"sync": False, "json": False})()
+        with redirect_stdout(buf):
+            board.cmd_members(self.store, dispatcher, ns)
+        self.assertIn("standby (unsent input, 2 queued)", buf.getvalue())
+
+        # 4. Debounced alert: no alert before grace window, ONE alert after >= 15s, no repeat spam
+        base_ts = time.time()
+        sent_n, rem_n = dispatcher.flush_once(now=base_ts + 5.0)
+        self.assertEqual((sent_n, rem_n), (0, 2))
+        self.assertEqual(len(drv.notified), 0)
+
+        sent_n, rem_n = dispatcher.flush_once(now=base_ts + 20.0)
+        self.assertEqual((sent_n, rem_n), (0, 2))
+        self.assertEqual(len(drv.notified), 1)
+        self.assertIn("@worker has unsent input — 2 msg(s) waiting", drv.notified[0][0])
+
+        # Second check while still blocked does NOT fire duplicate alert
+        dispatcher.flush_once(now=base_ts + 40.0)
+        self.assertEqual(len(drv.notified), 1)
+
+        # 5. Recovery when prompt clears -> auto-delivers batched msgs and resets alert state
+        drv.visible["w1:p2"] = (True, f"{rule}\n>\n{rule}\nstatus")
+        sent_n, rem_n = dispatcher.flush_once(now=base_ts + 45.0)
+        self.assertEqual((sent_n, rem_n), (2, 0))
+        self.assertEqual(len(drv.prompted), 2)
+
+        # 6. Alert state was reset: a new draft block fires a fresh single alert after grace
+        drv.visible["w1:p2"] = (True, f"{rule}\n> z\n{rule}\nstatus")
+        m4 = self.store.post_message(sender="coord", body="@worker ping 4")
+        d4 = dispatcher.dispatch_message(m4)
+        self.assertEqual(d4[0]["status"], "deferred_typing")
+        dispatcher.flush_once(now=time.time() + 20.0)
+        self.assertEqual(len(drv.notified), 2)
+
+        # 7. Graceful degradation when pane_read_visible fails -> delivers
+        drv.visible["w1:p2"] = (False, "pane_not_found")
+        sent_n, rem_n = dispatcher.flush_once(now=time.time() + 25.0)
+        self.assertEqual((sent_n, rem_n), (1, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

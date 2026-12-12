@@ -65,6 +65,8 @@ STATUS_GLYPHS = {
     "done": "●",
     "working": "◐",
     "blocked": "▲",
+    "standby": "✎",
+    "deferred_typing": "✎",
     "unknown": "◌",
     "offline": "○",
 }
@@ -872,7 +874,7 @@ class BoardStore:
                 SELECT d.*, m.sender, m.body, m.ts AS msg_ts, m.board
                 FROM deliveries d
                 LEFT JOIN messages m ON m.id = d.message_id
-                WHERE d.status IN ('queued', 'blocked', 'failed')
+                WHERE d.status IN ('queued', 'blocked', 'deferred_typing', 'failed')
                 ORDER BY d.id ASC LIMIT ?
                 """,
                 (limit,),
@@ -912,6 +914,9 @@ class PaneDriver:
 
     def agent_read(self, target: str, lines: int = 30) -> tuple[bool, str]:
         return False, f"{self.name} driver does not support agent_read"
+
+    def pane_read_visible(self, target: str, lines: int = 12, machine: Optional[str] = None) -> tuple[bool, str]:
+        return False, f"{self.name} driver does not support pane_read_visible"
 
     def pane_split(self, direction: str, ratio: float, cwd: str, focus: bool) -> tuple[bool, str, str]:
         return False, "", f"{self.name} driver does not support pane_split"
@@ -1083,6 +1088,19 @@ class HerdrDriver(PaneDriver):
             return True, out
         return False, err or out
 
+    def pane_read_visible(self, target: str, lines: int = 12, machine: Optional[str] = None) -> tuple[bool, str]:
+        rc, out, err = self._run(
+            ["pane", "read", target, "--source", "visible", "--lines", str(lines)],
+            timeout=3.0,
+            machine=machine,
+        )
+        if rc != 0:
+            return False, err or out
+        # Herdr CLI may exit 0 with a JSON error object (e.g. pane_not_found)
+        if out.startswith('{"error":'):
+            return False, out
+        return True, out
+
     def pane_split(self, direction: str, ratio: float, cwd: str, focus: bool) -> tuple[bool, str, str]:
         args = ["pane", "split", "--current", "--direction", direction, "--ratio", f"{ratio:.2f}", "--cwd", cwd]
         args.append("--focus" if focus else "--no-focus")
@@ -1205,6 +1223,14 @@ class TmuxDriver(PaneDriver):
             return True, out
         return False, err or out
 
+    def pane_read_visible(self, target: str, lines: int = 12, machine: Optional[str] = None) -> tuple[bool, str]:
+        if machine:
+            return False, "tmux driver does not support remote --machine"
+        rc, out, err = self._run(["capture-pane", "-p", "-t", self._resolve_target(target), "-S", f"-{lines}"], timeout=3.0)
+        if rc == 0:
+            return True, out
+        return False, err or out
+
     def pane_split(self, direction: str, ratio: float, cwd: str, focus: bool) -> tuple[bool, str, str]:
         pct = max(5, min(95, int(round(ratio * 100))))
         flag = "-h" if direction == "right" else "-v"
@@ -1262,14 +1288,175 @@ def build_batch_envelope(msgs: list[dict[str, Any]], target_name: str) -> str:
     return "\n".join(lines)
 
 
+_HORIZ_RULE_RE = re.compile(r"^[╭╮╰╯┌┐└┘├┤┬┴┼─━═┄┅┈┉\-_]{8,}$")
+_PROMPT_PREFIX_RE = re.compile(r"^[>›❯»](.*)$")
+
+
+def _strip_box_line(line: str) -> str:
+    s = line.strip()
+    if len(s) >= 2 and s[0] in ("│", "┃") and s[-1] in ("│", "┃"):
+        s = s[1:-1].strip()
+    elif s and s[0] in ("│", "┃"):
+        s = s[1:].strip()
+    return s
+
+
+def pane_has_unsent_input(visible_text: str) -> bool:
+    """Detect unsent user text in an idle agent pane's visible prompt input box.
+
+    Inspects the prompt box bounded by horizontal rule lines (e.g. '────') or a
+    trailing prompt line ('>' / '›' / '❯'). Treats empty '>'/'›' as clear and
+    degrades gracefully (returns False) on unrecognized or empty terminal output.
+    """
+    if not visible_text or not visible_text.strip():
+        return False
+    cleaned = strip_ansi(visible_text.replace("\r\n", "\n").replace("\r", "\n"))
+    lines = cleaned.split("\n")
+
+    rule_indices = [idx for idx, ln in enumerate(lines) if _HORIZ_RULE_RE.match(ln.strip())]
+
+    # Case 1: Prompt box bounded by two horizontal rule lines.
+    for i in range(len(rule_indices) - 1, 0, -1):
+        bot_idx = rule_indices[i]
+        top_idx = rule_indices[i - 1]
+        if bot_idx - top_idx <= 1 or bot_idx - top_idx > 12:
+            continue
+        inner = [_strip_box_line(ln) for ln in lines[top_idx + 1 : bot_idx]]
+        non_empty = [ln for ln in inner if ln]
+        if not non_empty:
+            continue
+        prompt_line_idx: Optional[int] = None
+        for j, ln in enumerate(non_empty):
+            if _PROMPT_PREFIX_RE.match(ln):
+                prompt_line_idx = j
+                break
+        if prompt_line_idx is not None:
+            m = _PROMPT_PREFIX_RE.match(non_empty[prompt_line_idx])
+            assert m is not None
+            after_glyph = m.group(1).strip()
+            if after_glyph or len(non_empty) > 1:
+                return True
+            return False
+
+    # Case 2: Single top horizontal rule near the bottom, or bare trailing prompt line.
+    if rule_indices and (len(lines) - 1 - rule_indices[-1]) <= 6:
+        tail = [_strip_box_line(ln) for ln in lines[rule_indices[-1] + 1 :] if _strip_box_line(ln)]
+    else:
+        tail = [_strip_box_line(ln) for ln in lines if _strip_box_line(ln)][-2:]
+    for ln in reversed(tail):
+        if _HORIZ_RULE_RE.match(ln):
+            continue
+        m = _PROMPT_PREFIX_RE.match(ln)
+        if m:
+            return bool(m.group(1).strip())
+    return False
+
+
 class Dispatcher:
     """Routes @mentions to idle/working/blocked Herdr agents and manages queued batch flushes."""
+
+    TYPING_ALERT_GRACE_S: float = 15.0
 
     def __init__(self, store: BoardStore, herdr: HerdrClient, local: bool, db_path: Optional[str]) -> None:
         self.store = store
         self.herdr = herdr
         self.local = local
         self.db_path = db_path
+        self._standby_mem: dict[str, dict[str, Any]] = {}
+
+    def _standby_file(self) -> Optional[Path]:
+        sd = getattr(self.store, "state_dir", None)
+        return (Path(sd) / "standby_alerts.json") if sd is not None else None
+
+    def _load_standby_state(self) -> dict[str, dict[str, Any]]:
+        sf = self._standby_file()
+        if sf is None:
+            return dict(self._standby_mem)
+        if not sf.is_file():
+            return {}
+        try:
+            data = json.loads(sf.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+        return {}
+
+    def _save_standby_state(self, state: dict[str, dict[str, Any]]) -> None:
+        self._standby_mem = dict(state)
+        sf = self._standby_file()
+        if sf is None:
+            return
+        try:
+            sf.parent.mkdir(parents=True, exist_ok=True)
+            tmp = sf.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state), encoding="utf-8")
+            os.replace(tmp, sf)
+        except OSError:
+            pass
+
+    def _record_typing_standby(self, target_name: str, waiting_count: int, now: Optional[float] = None) -> bool:
+        """Track standby duration and fire ONE debounced alert after TYPING_ALERT_GRACE_S."""
+        ts = time.time() if now is None else now
+        state = self._load_standby_state()
+        key = f"{self.store.board_name}:{target_name}"
+        entry = state.get(key)
+        fired = False
+        if not isinstance(entry, dict) or "first_seen" not in entry:
+            state[key] = {"first_seen": ts, "notified": False}
+        else:
+            if not entry.get("notified") and (ts - float(entry["first_seen"])) >= self.TYPING_ALERT_GRACE_S:
+                title = f"board: @{target_name} has unsent input — {waiting_count} msg(s) waiting"
+                body = f"Clear or send the draft in @{target_name}'s pane to auto-deliver queued message(s)."
+                self.herdr.notify(title, body)
+                entry["notified"] = True
+                fired = True
+        self._save_standby_state(state)
+        return fired
+
+    def _clear_typing_standby(self, target_name: str) -> None:
+        state = self._load_standby_state()
+        key = f"{self.store.board_name}:{target_name}"
+        if key in state:
+            state.pop(key, None)
+            self._save_standby_state(state)
+
+    def _resolve_pane_id(
+        self,
+        token: str,
+        agents: list[dict[str, Any]],
+        m_rec: Optional[dict[str, Any]],
+    ) -> Optional[str]:
+        eff_agents = self.herdr.agent_list(machine=m_rec["machine"]) if (m_rec and m_rec.get("machine")) else agents
+        if m_rec:
+            a = self._lookup_live_agent(m_rec.get("pane_id"), m_rec.get("herdr_name"), m_rec["name"], eff_agents)
+            if a and a.get("pane_id"):
+                return str(a["pane_id"])
+            if m_rec.get("pane_id"):
+                return str(m_rec["pane_id"])
+        a = self._lookup_live_agent(token if ":" in token else None, token, token, eff_agents)
+        if a and a.get("pane_id"):
+            return str(a["pane_id"])
+        return None
+
+    def _pane_has_unsent_input(
+        self,
+        pane_id: Optional[str],
+        herdr_target: Optional[str],
+        machine: Optional[str] = None,
+    ) -> bool:
+        if not hasattr(self.herdr, "pane_read_visible"):
+            return False
+        target = pane_id or herdr_target
+        if not target:
+            return False
+        try:
+            ok, text = self.herdr.pane_read_visible(target, lines=12, machine=machine)
+        except Exception:
+            return False
+        if not ok or not text:
+            return False
+        return pane_has_unsent_input(text)
 
     def _lookup_live_agent(
         self,
@@ -1440,8 +1627,28 @@ class Dispatcher:
                 continue
 
             if status in ("idle", "done") or force:
+                pane_id = self._resolve_pane_id(tok, agents, m_rec)
+                if not force and self._pane_has_unsent_input(pane_id, herdr_target, machine=t_machine):
+                    rec = self.store.create_delivery(
+                        msg["id"],
+                        t_name,
+                        status="deferred_typing",
+                        attempts=0,
+                        last_error="unsent input in pane",
+                    )
+                    waiting_n = sum(
+                        1
+                        for d in self.store.list_deliveries(include_all=False)
+                        if d["target_name"] == t_name and d["status"] in ("queued", "blocked", "deferred_typing")
+                    )
+                    self._record_typing_standby(t_name, max(1, waiting_n))
+                    need_flush = True
+                    results.append(rec)
+                    continue
                 env = build_envelope(msg, t_name)
                 ok, err = self.herdr.agent_prompt(herdr_target, env, machine=t_machine)
+                if ok:
+                    self._clear_typing_standby(t_name)
                 rec = self.store.create_delivery(
                     msg["id"],
                     t_name,
@@ -1461,11 +1668,11 @@ class Dispatcher:
             self.spawn_background_flush()
         return results
 
-    def flush_once(self) -> tuple[int, int]:
-        """Try to flush queued/blocked deliveries once. Returns (sent_count, remaining_pending)."""
+    def flush_once(self, now: Optional[float] = None) -> tuple[int, int]:
+        """Try to flush queued/blocked/deferred_typing deliveries once. Returns (sent_count, remaining_pending)."""
         pending = [
             d for d in self.store.list_deliveries(include_all=False)
-            if d["status"] in ("queued", "blocked")
+            if d["status"] in ("queued", "blocked", "deferred_typing")
         ]
         if not pending or not self.herdr.enabled:
             return 0, len(pending)
@@ -1484,6 +1691,7 @@ class Dispatcher:
             if not herdr_target:
                 for d in d_list:
                     self.store.update_delivery(d["id"], "failed", inc_attempt=False, last_error="target unavailable")
+                self._clear_typing_standby(t_name)
                 continue
 
             if status == "blocked":
@@ -1500,14 +1708,28 @@ class Dispatcher:
                 continue
 
             if status in ("idle", "done"):
+                pane_id = self._resolve_pane_id(t_name, agents, m_rec)
+                if self._pane_has_unsent_input(pane_id, herdr_target, machine=t_machine):
+                    for d in d_list:
+                        if d["status"] != "deferred_typing":
+                            self.store.update_delivery(
+                                d["id"], "deferred_typing", inc_attempt=False, last_error="unsent input in pane"
+                            )
+                    self._record_typing_standby(t_name, len(d_list), now=now)
+                    remaining += len(d_list)
+                    continue
+
                 msgs = [self.store.get_message(d["message_id"]) for d in d_list]
                 valid_msgs = [m for m in msgs if m is not None]
                 if not valid_msgs:
                     for d in d_list:
                         self.store.update_delivery(d["id"], "cancelled", last_error="message deleted")
+                    self._clear_typing_standby(t_name)
                     continue
                 env = build_batch_envelope(valid_msgs, t_name)
                 ok, err = self.herdr.agent_prompt(herdr_target, env, machine=t_machine)
+                if ok:
+                    self._clear_typing_standby(t_name)
                 for d in d_list:
                     if ok:
                         self.store.update_delivery(d["id"], "sent", inc_attempt=True, last_error=None)
@@ -1723,18 +1945,37 @@ def cmd_unregister(store: BoardStore, args: argparse.Namespace) -> int:
 
 def cmd_members(store: BoardStore, dispatcher: Dispatcher, args: argparse.Namespace) -> int:
     members = dispatcher.sync_members_with_herdr() if args.sync else store.list_members()
+    typing_counts: dict[str, int] = {}
+    for d in store.list_deliveries(include_all=False):
+        if d.get("status") == "deferred_typing":
+            tgt = d.get("target_name") or ""
+            typing_counts[tgt] = typing_counts.get(tgt, 0) + 1
     if args.json:
-        print(json.dumps(members, indent=2, ensure_ascii=False))
+        out_members: list[dict[str, Any]] = []
+        for m in members:
+            rec = dict(m)
+            t_cnt = typing_counts.get(m["name"], 0)
+            if t_cnt > 0:
+                rec["standby"] = True
+                rec["deferred_typing"] = t_cnt
+            out_members.append(rec)
+        print(json.dumps(out_members, indent=2, ensure_ascii=False))
         return 0
     if not members:
         print("(no registered members)")
         return 0
     for m in members:
-        glyph = STATUS_GLYPHS.get(m["status"], "◌")
+        t_cnt = typing_counts.get(m["name"], 0)
+        if t_cnt > 0:
+            glyph = STATUS_GLYPHS.get("standby", "✎")
+            st_disp = f"standby (unsent input, {t_cnt} queued)"
+        else:
+            glyph = STATUS_GLYPHS.get(m["status"], "◌")
+            st_disp = f"{m['status']:<8}"
         role_s = f" · {m['role']}" if m.get("role") else ""
         pane_s = m.get("pane_id") or "-"
         kind_s = m.get("agent_kind") or "-"
-        print(f"{glyph} @{m['name']:<16} {m['status']:<8} pane={pane_s:<8} kind={kind_s}{role_s}")
+        print(f"{glyph} @{m['name']:<16} {st_disp} pane={pane_s:<8} kind={kind_s}{role_s}")
     return 0
 
 
@@ -1781,8 +2022,11 @@ def cmd_post(store: BoardStore, dispatcher: Dispatcher, args: argparse.Namespace
 
     print(format_message_line(msg))
     for d in deliveries:
-        err_s = f" ({d['last_error']})" if d.get("last_error") else ""
-        print(f"  -> @{d['target_name']}: {d['status']}{err_s}")
+        if d["status"] == "deferred_typing":
+            print(f"  -> @{d['target_name']}: deferred (unsent input in pane)")
+        else:
+            err_s = f" ({d['last_error']})" if d.get("last_error") else ""
+            print(f"  -> @{d['target_name']}: {d['status']}{err_s}")
     return 0
 
 
@@ -2054,7 +2298,7 @@ def cmd_queue(store: BoardStore, dispatcher: Dispatcher, args: argparse.Namespac
         return 0
     for d in rows:
         err_s = f" · {d['last_error']}" if d.get("last_error") else ""
-        print(f"d#{d['id']} msg#{d['message_id']} -> @{d['target_name']:<14} {d['status']:<9} att={d['attempts']}{err_s}")
+        print(f"d#{d['id']} msg#{d['message_id']} -> @{d['target_name']:<14} {d['status']:<15} att={d['attempts']}{err_s}")
     return 0
 
 
@@ -3580,33 +3824,48 @@ class BoardTUI:
 
         # Roster, Channels & Attention sidebar
         if sidebar_w > 0:
+            typing_counts: dict[str, int] = {}
+            for d in pending:
+                if d.get("status") == "deferred_typing":
+                    qt = d.get("target_name") or d.get("target") or ""
+                    typing_counts[qt] = typing_counts.get(qt, 0) + 1
             sx = chat_w
             for ry in range(body_top, status_y):
                 safe_add(win, ry, sx, "│", self.theme["dim"])
             safe_add(win, body_top, sx + 2, f"ROSTER ({len(members)})", self.theme["accent"])
             for idx, m in enumerate(members[: max(0, body_h - 1)]):
                 st = m["status"]
-                glyph = STATUS_GLYPHS.get(st, "◌")
-                g_attr = (
-                    self.theme["ok"]
-                    if st in ("idle", "done")
-                    else self.theme["warn"]
-                    if st == "working"
-                    else self.theme["err"]
-                    if st == "blocked"
-                    else self.theme["dim"]
-                )
+                t_cnt = typing_counts.get(m["name"], 0)
+                if t_cnt > 0:
+                    glyph = STATUS_GLYPHS.get("standby", "✎")
+                    g_attr = self.theme["warn"]
+                else:
+                    glyph = STATUS_GLYPHS.get(st, "◌")
+                    g_attr = (
+                        self.theme["ok"]
+                        if st in ("idle", "done")
+                        else self.theme["warn"]
+                        if st == "working"
+                        else self.theme["err"]
+                        if st == "blocked"
+                        else self.theme["dim"]
+                    )
                 ry_m = body_top + 1 + idx
                 safe_add(win, ry_m, sx + 2, glyph, g_attr)
                 is_sticky = m["name"] in self.sticky_targets
                 pfx_m = "*" if is_sticky else " "
-                label = f"{pfx_m}@{m['name']}" + (f" · {m['role']}" if m.get("role") else "")
+                if t_cnt > 0:
+                    label = f"{pfx_m}@{m['name']} [typing:{t_cnt}]"
+                    lbl_attr = self.theme["warn"]
+                else:
+                    label = f"{pfx_m}@{m['name']}" + (f" · {m['role']}" if m.get("role") else "")
+                    lbl_attr = self.theme["ok"] if is_sticky else self.theme["normal"]
                 safe_add(
                     win,
                     ry_m,
                     sx + 3,
                     label[: sidebar_w - 4],
-                    self.theme["ok"] if is_sticky else self.theme["normal"],
+                    lbl_attr,
                 )
                 self._click_regions.append((ry_m, sx + 2, sx + sidebar_w - 1, "roster_toggle", m["name"]))
             ch_top = body_top + 2 + min(len(members), max(0, body_h - 1))
@@ -3681,8 +3940,13 @@ class BoardTUI:
                             q_msg = d.get("message_id", d.get("id", "?"))
                             q_tgt = d.get("target", d.get("target_name", d.get("sender", "?")))
                             q_st = d.get("status", "queued")
-                            q_lbl = f"#{q_msg}→@{q_tgt} [{q_st}]"
-                            safe_add(win, qy, sx + 2, q_lbl[: sidebar_w - 3], self.theme["dim"])
+                            if q_st == "deferred_typing":
+                                q_lbl = f"#{q_msg}→@{q_tgt} [typing]"
+                                q_row_attr = self.theme["warn"]
+                            else:
+                                q_lbl = f"#{q_msg}→@{q_tgt} [{q_st}]"
+                                q_row_attr = self.theme["dim"]
+                            safe_add(win, qy, sx + 2, q_lbl[: sidebar_w - 3], q_row_attr)
                             self._click_regions.append((qy, sx + 2, sx + sidebar_w - 1, "open_queue", ""))
 
         # Floating upward autocomplete popup
@@ -3880,6 +4144,7 @@ board ask @human 'Deploy release v1.0?' --as worker --choices y,n --timeout 300 
 - **Shell quoting:** Always single-quote message bodies (`board post '...' --as worker`) so bash does not expand backticks, `$vars`, or `!`.
 - **Reserved human handles:** Handles in `BOARD_HUMAN` (default `human,user`) cannot be spoofed via `board post --as` without `BOARD_HUMAN_KEY`.
 - **Auto-notify on `--reply`:** Passing `--reply ID` automatically notifies the parent message's sender even if you do not repeat their `@handle`.
+- **Empty-prompt guard:** Before injecting into an idle pane, `board` inspects the visible prompt box; if unsent user input is present, delivery is deferred (`deferred_typing` / standby) and auto-delivers once cleared (with a debounced notification after 15s). Use `--force` to override.
 - **Non-loopback `serve`:** Binding `board serve` to a non-loopback interface requires `--token` or `BOARD_TOKEN` (exits `1` otherwise).
 - **Offline/sandbox safety:** `board --skill` short-circuits before touching SQLite, sockets, environment state directories, or pane drivers.
 
