@@ -21,6 +21,8 @@ import board  # noqa: E402
 
 class TestBoardCore(unittest.TestCase):
     def setUp(self) -> None:
+        self._old_notify_prefix = os.environ.get("BOARD_NOTIFY_PREFIX")
+        os.environ["BOARD_NOTIFY_PREFIX"] = "[UNIT TEST — safe to ignore] "
         self.tmp = tempfile.TemporaryDirectory()
         self.state_dir = Path(self.tmp.name)
         self.db_file = self.state_dir / "board.db"
@@ -29,6 +31,10 @@ class TestBoardCore(unittest.TestCase):
     def tearDown(self) -> None:
         self.store.close()
         self.tmp.cleanup()
+        if self._old_notify_prefix is None:
+            os.environ.pop("BOARD_NOTIFY_PREFIX", None)
+        else:
+            os.environ["BOARD_NOTIFY_PREFIX"] = self._old_notify_prefix
 
     def test_members_and_messages_crud(self) -> None:
         rec = self.store.register_member("alice", pane_id="%1", role="worker")
@@ -604,6 +610,36 @@ class TestBoardCore(unittest.TestCase):
             self.assertTrue(any("mac_box" in t for t, _ in fdrv.notified))
         finally:
             board.HerdrDriver.reset_circuit("remote-mac")
+
+    def test_notify_env_controls_prefix_and_suppression(self) -> None:
+        from unittest.mock import patch
+
+        # 1. BOARD_NOTIFY_PREFIX prepends prefix to notification title
+        with patch.dict(os.environ, {"BOARD_NOTIFY_PREFIX": "[UNIT TEST — safe to ignore] ", "BOARD_NO_NOTIFY": ""}):
+            self.assertEqual(
+                board._prepare_notification_title("board: ping"),
+                "[UNIT TEST — safe to ignore] board: ping",
+            )
+            with patch("shutil.which", return_value="/usr/bin/notify-send"), patch("subprocess.Popen") as mock_popen:
+                board.notify_desktop("board: ping", "hello")
+                mock_popen.assert_called_once()
+                cmd = mock_popen.call_args[0][0]
+                self.assertEqual(cmd[3], "[UNIT TEST — safe to ignore] board: ping")
+
+        # 2. BOARD_NO_NOTIFY=1 suppresses desktop, Herdr, and tmux notifications
+        with patch.dict(os.environ, {"BOARD_NO_NOTIFY": "1"}):
+            self.assertIsNone(board._prepare_notification_title("board: ping"))
+            with patch("shutil.which", return_value="/usr/bin/notify-send"), patch("subprocess.Popen") as mock_popen:
+                board.notify_desktop("board: ping", "hello")
+                mock_popen.assert_not_called()
+            hdrv = board.HerdrDriver(force_enable=True)
+            with patch.object(hdrv, "_run") as mock_hrun:
+                hdrv.notify("board: ping", "hello")
+                mock_hrun.assert_not_called()
+            tdrv = board.TmuxDriver(force_enable=True)
+            with patch.object(tdrv, "_run") as mock_trun:
+                tdrv.notify("board: ping", "hello")
+                mock_trun.assert_not_called()
 
 
 if __name__ == "__main__":

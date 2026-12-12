@@ -1047,6 +1047,14 @@ class BoardStore:
         return [dict(r) for r in rows]
 
 
+def _prepare_notification_title(title: str) -> Optional[str]:
+    """Return prefixed notification title, or None when BOARD_NO_NOTIFY=1 suppresses notifications."""
+    if os.environ.get("BOARD_NO_NOTIFY", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    prefix = os.environ.get("BOARD_NOTIFY_PREFIX", "")
+    return f"{prefix}{title}" if prefix else title
+
+
 class PaneDriver:
     """Abstract pane/multiplexer driver interface for agent discovery and dispatch."""
 
@@ -1284,7 +1292,10 @@ class HerdrDriver(PaneDriver):
         return rc == 0, err or out
 
     def notify(self, title: str, body: str) -> None:
-        self._run(["notification", "show", title, "--body", body, "--sound", "request"], timeout=3.0)
+        eff_title = _prepare_notification_title(title)
+        if eff_title is None:
+            return
+        self._run(["notification", "show", eff_title, "--body", body, "--sound", "request"], timeout=3.0)
 
 
 HerdrClient = HerdrDriver
@@ -1415,7 +1426,10 @@ class TmuxDriver(PaneDriver):
         return self.pane_run(pane_id, kind)
 
     def notify(self, title: str, body: str) -> None:
-        self._run(["display-message", f"{title}: {body}"], timeout=3.0)
+        eff_title = _prepare_notification_title(title)
+        if eff_title is None:
+            return
+        self._run(["display-message", f"{eff_title}: {body}"], timeout=3.0)
 
 
 def create_pane_driver(driver: Optional[str] = None, machine: Optional[str] = None) -> PaneDriver:
@@ -2124,11 +2138,14 @@ def parse_duration_seconds(val: str) -> float:
 
 def notify_desktop(title: str, body: str) -> None:
     """Best-effort cross-platform notification (notify-send / osascript / terminal bell)."""
+    eff_title = _prepare_notification_title(title)
+    if eff_title is None:
+        return
     ns = shutil.which("notify-send")
     if ns:
         try:
             subprocess.Popen(
-                [ns, "-a", "board", title, body[:200]],
+                [ns, "-a", "board", eff_title, body[:200]],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -2144,7 +2161,7 @@ def notify_desktop(title: str, body: str) -> None:
                         osa,
                         "-e",
                         "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
-                        title[:200],
+                        eff_title[:200],
                         body[:200],
                     ],
                     stdout=subprocess.DEVNULL,

@@ -22,6 +22,8 @@ import board  # noqa: E402
 
 class TestHitlAndBugs(unittest.TestCase):
     def setUp(self) -> None:
+        self._old_notify_prefix = os.environ.get("BOARD_NOTIFY_PREFIX")
+        os.environ["BOARD_NOTIFY_PREFIX"] = "[UNIT TEST — safe to ignore] "
         self.tmp = tempfile.TemporaryDirectory()
         self.state_dir = Path(self.tmp.name)
         self.db_file = self.state_dir / "board.db"
@@ -30,6 +32,10 @@ class TestHitlAndBugs(unittest.TestCase):
     def tearDown(self) -> None:
         self.store.close()
         self.tmp.cleanup()
+        if self._old_notify_prefix is None:
+            os.environ.pop("BOARD_NOTIFY_PREFIX", None)
+        else:
+            os.environ["BOARD_NOTIFY_PREFIX"] = self._old_notify_prefix
 
     def test_concurrent_asks_reply_to_isolation_and_json(self) -> None:
         board_py = str(REPO_ROOT / "board.py")
