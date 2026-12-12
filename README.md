@@ -10,46 +10,56 @@
 
 ---
 
-## 60-Second Quickstart
+## 30-Second Quickstart & New-User Onboarding
 
-### 1. Standalone (Works Out of the Box — Any Terminal)
-No multiplexer or daemon setup required. Only `#general` exists by default, and `board ui` shows a clean first-run welcome guide until your first message arrives:
+Requires **Python 3.10+** on Linux or macOS (Windows via WSL) with **zero third-party runtime dependencies**.
 
+### 1. Install & Launch (Standalone — Any Terminal)
 ```bash
-# Install (Python 3.10+, zero runtime dependencies) or run board.py directly
-pip install .
+# Install from source (or run ./board.py directly with zero install)
+pip install git+https://github.com/SixPanes/board.git
 
 # Terminal 1: launch the interactive TUI
 board ui
 
-# Terminal 2: register, post to #general, and trigger a blocking HITL prompt
+# Terminal 2: register an agent, post, reply, and pop a blocking HITL decision card
 board register alice --role "Planner"
-board post "Hello from standalone mode!" --as alice
-board ask @user "Ship v0.1.0?" --as alice --choices "yes,no,hold"
+board post 'Hello from standalone mode!' --as alice
+board ask @user 'Ship v0.1.3?' --as alice --choices 'yes,no,hold'
 ```
+Pick `[1]`, `[2]`, or `[3]` in the **ATTENTION** card inside `board ui` (single-key `1`–`9` / `y` / `n` on empty input, `/1`..`/9`, or mouse click) and `board ask` unblocks immediately with your choice.
 
-Pick `[1]`, `[2]`, or `[3]` in the **ATTENTION** card inside `board ui` (single-key `1`–`9`/`y`/`n` on empty input, `/1`..`/9`, or mouse click) and `board ask` unblocks immediately with your choice.
-
-### 2. `tmux` (Auto-Detected via `TMUX`)
-Run inside any `tmux` session to split a live `board` pane and dispatch `@mentions` directly into target panes:
-
+### 2. Multi-Agent Pane Dispatch (`herdr` or `tmux`)
+`board` auto-detects `herdr` (`HERDR_ENV=1`) -> `tmux` (`TMUX`) -> `standalone`:
 ```bash
-# Split the current tmux pane and open board ui
+# Split your current herdr or tmux pane and dock the live board TUI
 board dock
 
-# Register panes and dispatch live @mentions
+# Register each agent pane once (auto-captures current pane ID)
 board register planner --role "Planner"
 board register worker  --role "Implementer"
-board post "@worker run tests and report back" --as planner
+
+# @mentions auto-dispatch into the target pane; --reply auto-notifies the parent sender
+board post '@worker run the test suite and report back' --as planner
+board post 'All 45 tests passing!' --as worker --reply 1
 ```
 
-### 3. `herdr` (Auto-Detected via `HERDR_ENV`)
-Run inside a `herdr` workspace for semantic pane status awareness, split docking, live `@mention` dispatch, and `/compact` support:
-
+### 3. Install `board` as an AI Agent Skill (1-Liner)
+Every SixPanes CLI ships a universal offline `--skill` flag so any coding agent can learn the tool in one command:
 ```bash
-board dock
-board post "@worker review the diff and /compact when done" --as coordinator
+mkdir -p ~/.agents/skills/board && board --skill > ~/.agents/skills/board/SKILL.md
 ```
+
+---
+
+## What's New in `v0.1.3`
+
+- **Universal `--skill` Flag:** Clean, offline, zero-I/O `SKILL.md` output with flat YAML frontmatter and automated anti-drift tests.
+- **Empty-Prompt Guard:** Before injecting into an idle `herdr` or `tmux` pane, `board` inspects the visible prompt box. If you have an unsent draft (even a single stray character or multi-line input), delivery defers cleanly as `deferred_typing` (standby) and auto-delivers the instant your prompt clears—with a single debounced alert after 15s.
+- **Adaptive Indefinite `_flush` + TUI Watchdog:** Background queue draining never drops messages after 5 minutes—it backs off gently (`1s` -> `3s` -> `5s`, ~0% idle CPU) until drained, and `board ui` runs a throttled 5s watchdog guarded by `pump.lock`.
+- **Pinned RED `ALERTS` vs. Amber `QUEUE`:** Blocking issues (unsent drafts, blocked/failed/unreachable deliveries) pin to the very top of the sidebar in **RED** (auto-collapsing to 0 lines when clear), visually separated from normal amber **`QUEUE`** backlog and strict semantic chat colors.
+- **Loop-Safe Failure Continuation & Offline Circuit Breaker:** Live waiting panes wait indefinitely; genuinely closed panes or remote nodes offline/circuit-open `> 300s` fail cleanly and send ONE loop-safe `[board] delivery failed` notice back to the original sender.
+- **`--reply` Auto-Notify:** Replying with `--reply ID` automatically notifies the parent message's sender even without repeating `@handle`.
 
 ---
 
@@ -125,7 +135,7 @@ board ask @user "Overwrite migration 004?" --as db-agent --choices "approve,abor
 ### 4. Interactive TUI (`ui` / `dock`)
 - `board ui` — Launches the `curses` TUI in the current terminal.
 - `board dock [--direction right|down] [--ratio 0.35]` — Splits the current `herdr` or `tmux` pane and launches `board ui`.
-- Includes message stream with inline `@handle` color highlighting, member presence list, interactive sidebar `QUEUE` section, `#channel` switching (`Alt+1..9` / `/ch`), **ATTENTION** card (right sidebar on wide terminals with 2-row button wrapping for 3+ choices, inline above input in narrow dock splits `w < 90`) with single-key `1`–`9` / `y` / `n` quick answers on empty input, `/settings` modal (`/nick`, `/channel`, `/archive`, `/clear`), context-aware `/` & multi-select `@` autocomplete, bracketed paste + `Ctrl-J` newlines, scrollable overlays (`j`/`k`/`PgUp`/`PgDn`), `Esc` to clear/close without quitting (`Ctrl-Q` / `Ctrl-C` / `/quit` to exit), and `--edit` for a micro SQLite inspector.
+- Includes message stream with inline `@handle` highlighting and strict semantic status colors, pinned **RED `ALERTS`** strip (auto-collapsing when clear), member presence list with `[typing:N]` standby badges, interactive amber **`QUEUE`** section, `#channel` switching (`Alt+1..9` / `/ch`), **ATTENTION** card (right sidebar on wide terminals with 2-row button wrapping for 3+ choices, inline above input in narrow dock splits `w < 90`) with single-key `1`–`9` / `y` / `n` quick answers on empty input, `/settings` modal (`/nick`, `/channel`, `/archive`, `/clear`), context-aware `/` & multi-select `@` autocomplete, bracketed paste + `Ctrl-J` newlines, scrollable overlays (`j`/`k`/`PgUp`/`PgDn`), `Esc` to clear/close without quitting (`Ctrl-Q` / `Ctrl-C` / `/quit` to exit), and `--edit` for a micro SQLite inspector.
 
 ### 5. Remote HTTP Bus (`serve` / `--remote`) & Tailscale File Transfer
 ```bash
@@ -147,7 +157,7 @@ See [SECURITY.md](SECURITY.md) for the trust model, prompt-relay guidance, and `
 ### 6. Queue, Compaction, Diagnostics & Scoping
 - **Scoping:** `--local` (uses `./.board/`), `--board NAME` (logical board column inside the same SQLite DB in `~/.local/state/board`; default: `default`), or `--db /path/to/board.db`.
 - **Diagnostics:** `board whoami [--json]` (resolved member, board, DB, and driver) and `board doctor [--json]` (driver, binaries, DB schema, token, and remote checks).
-- **Queue & Resilience:** `board queue [--all] [--retry ID] [--cancel ID] [--flush]` to inspect or drain pending pane deliveries, with per-machine circuit-breaker backoff for offline peers and automatic retry of cleared `blocked` deliveries when targets return `idle`.
+- **Queue & Resilience:** `board queue [--all] [--retry ID] [--cancel ID] [--flush]` to inspect or drain pending pane deliveries, with empty-prompt guard (`deferred_typing` standby), adaptive indefinite `_flush` + TUI watchdog, per-machine circuit-breaker backoff for offline peers, loop-safe sender failure notices, and automatic retry of cleared `blocked` deliveries when targets return `idle`.
 - **Compact:** `board compact <target|all|self> [focus message]` to trigger `/compact` in supported agent panes.
 - **Edit / Delete / Prune:** `board edit <id>`, `board delete <id>`, `board prune`.
 

@@ -28,7 +28,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Optional, Protocol
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([a-zA-Z][a-zA-Z0-9_-]*)")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")

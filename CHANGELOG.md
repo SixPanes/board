@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-12
+
+### Added
+- **Universal `--skill` Flag & Anti-Drift Test:** `board --skill` prints a self-contained AI agent `SKILL.md` (flat YAML frontmatter pulling `__version__`, clean stdout, zero ANSI, offline short-circuit before DB/filesystem/socket/driver I/O) for one-line skill installation.
+- **Empty-Prompt Guard & Debounced Standby Alerts:** Inspects visible prompt input boxes (`herdr pane read --source visible --lines 12` and `tmux capture-pane -p -S -12`) before injecting into idle panes. Unsent drafts (including stray single characters or multi-line drafts) defer as `deferred_typing` (standby) and auto-deliver the instant the prompt clears, firing one debounced notification after 15s of standby (`--force` overrides).
+- **Adaptive Indefinite `_flush` & TUI Watchdog:** Removed the hard 5-minute `_flush` cliff in favor of adaptive backoff (`1s` -> `3s` -> `5s`, reset to `1s` on progress) that runs until `remaining == 0`, paired with a throttled 5s `BoardTUI` watchdog guarded by `pump.lock`.
+- **Loop-Safe Sender Failure Continuation:** Terminal delivery failures (pane closed/unavailable or remote machine offline/circuit-open `> 300s`) mark deliveries `failed` and emit a single loop-safe `[board] delivery failed: #ID could not reach @target (reason)` notice back to the original sender without recursive loops.
+- **Pinned Sidebar `ALERTS` Strip & Strict Semantic Colors:** Added an auto-collapsing **RED `ALERTS`** strip pinned at the very top of the sidebar (above `ROSTER`, `CHANNELS`, `ATTENTION`, and amber `QUEUE`), and enforced strict semantic colors across chat, status notices, and queue items (green = delivered/OK only, amber = standby/retry/warn, red = failed/unreachable/alert).
+
+### Fixed
+- **Auto-Notify on `--reply`:** Replying to a message via `--reply ID` automatically notifies the parent message's sender even when their `@handle` is not repeated in the body.
+
 ## [0.1.2] - 2026-12-05
 
 ### Added
