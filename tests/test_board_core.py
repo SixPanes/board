@@ -171,6 +171,65 @@ class TestBoardCore(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("required", r.stderr)
 
+    def test_reply_auto_notifies_parent_sender(self) -> None:
+        class _FakeHerdr:
+            enabled = True
+
+            def __init__(self) -> None:
+                self.prompted: list[tuple[str, str]] = []
+
+            def agent_list(self, machine=None):
+                return [
+                    {"name": "coordinator", "pane_id": "%1", "agent_status": "idle"},
+                    {"name": "scripts", "pane_id": "%2", "agent_status": "idle"},
+                ]
+
+            def pane_get(self, pane_id: str):
+                return None
+
+            def agent_prompt(self, target: str, text: str, machine=None):
+                self.prompted.append((target, text))
+                return True, None
+
+            def notify(self, title: str, body: str) -> None:
+                pass
+
+        self.store.register_member("coordinator", pane_id="%1")
+        self.store.register_member("scripts", pane_id="%2")
+        fake_herdr = _FakeHerdr()
+        dispatcher = board.Dispatcher(self.store, fake_herdr, local=True, db_path=str(self.db_file))
+
+        # 1. Reply without @mention auto-delivers to parent's sender
+        parent = self.store.post_message(sender="coordinator", body="@scripts please run task")
+        reply = self.store.post_message(sender="scripts", body="done!", reply_to=parent["id"])
+        deliveries = dispatcher.dispatch_message(reply)
+        self.assertEqual(len(deliveries), 1)
+        self.assertEqual(deliveries[0]["target_name"], "coordinator")
+        self.assertEqual(deliveries[0]["status"], "sent")
+        self.assertEqual(len(fake_herdr.prompted), 1)
+
+        # 2. Reply WITH explicit @mention does not duplicate delivery
+        reply2 = self.store.post_message(sender="scripts", body="@coordinator all good", reply_to=parent["id"])
+        deliveries2 = dispatcher.dispatch_message(reply2)
+        self.assertEqual(len(deliveries2), 1)
+        self.assertEqual(deliveries2[0]["target_name"], "coordinator")
+
+        # 3. Replying to your own message does not self-deliver
+        self_reply = self.store.post_message(sender="coordinator", body="followup note", reply_to=parent["id"])
+        self.assertEqual(dispatcher.dispatch_message(self_reply), [])
+
+        # 4. Replying to a human message creates an attention delivery
+        h_parent = self.store.post_message(sender="human", body="@scripts check status")
+        h_reply = self.store.post_message(sender="scripts", body="all green", reply_to=h_parent["id"])
+        h_deliveries = dispatcher.dispatch_message(h_reply)
+        self.assertEqual(len(h_deliveries), 1)
+        self.assertEqual(h_deliveries[0]["target_name"], "human")
+        self.assertEqual(h_deliveries[0]["status"], "attention")
+
+        # 5. Nonexistent reply_to degrades cleanly
+        orphan = self.store.post_message(sender="scripts", body="orphan reply", reply_to=999999)
+        self.assertEqual(dispatcher.dispatch_message(orphan), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1361,7 +1361,19 @@ class Dispatcher:
         mentions = json.loads(msg.get("mentions_json") or "[]")
         ch = msg.get("channel") or "general"
         subs = self.store.list_channel_subs(ch) if ch != "general" else []
-        if not mentions and not subs:
+        sender_norm = str(msg.get("sender") or "").lstrip("@").strip().lower()
+        reply_target: Optional[str] = None
+        reply_to = msg.get("reply_to")
+        if reply_to is not None:
+            try:
+                parent = self.store.get_message(int(reply_to))
+            except (TypeError, ValueError):
+                parent = None
+            if parent and parent.get("sender"):
+                cand = str(parent["sender"]).lstrip("@").strip()
+                if cand and cand.lower() != sender_norm:
+                    reply_target = cand
+        if not mentions and not subs and not reply_target:
             return []
 
         agents = self.herdr.agent_list() if self.herdr.enabled else []
@@ -1371,15 +1383,22 @@ class Dispatcher:
         for tok in mentions:
             if tok == "all":
                 for m in self.store.list_members():
-                    if m["name"] != msg["sender"] and m["name"] not in seen:
-                        seen.add(m["name"])
+                    m_key = m["name"].lower()
+                    if m_key != sender_norm and m_key not in seen:
+                        seen.add(m_key)
                         targets.append(m["name"])
-            elif tok != msg["sender"] and tok not in seen:
-                seen.add(tok)
-                targets.append(tok)
+            else:
+                t_key = tok.lower()
+                if t_key != sender_norm and t_key not in seen:
+                    seen.add(t_key)
+                    targets.append(tok)
+        if reply_target and reply_target.lower() not in seen:
+            seen.add(reply_target.lower())
+            targets.append(reply_target)
         for sub in subs:
-            if sub != msg["sender"] and sub not in seen:
-                seen.add(sub)
+            s_key = sub.lower()
+            if s_key != sender_norm and s_key not in seen:
+                seen.add(s_key)
                 targets.append(sub)
 
         results: list[dict[str, Any]] = []
