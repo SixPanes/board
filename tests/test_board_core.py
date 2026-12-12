@@ -230,6 +230,62 @@ class TestBoardCore(unittest.TestCase):
         orphan = self.store.post_message(sender="scripts", body="orphan reply", reply_to=999999)
         self.assertEqual(dispatcher.dispatch_message(orphan), [])
 
+    def test_skill_flag_and_anti_drift(self) -> None:
+        import argparse
+        import re
+
+        board_py = str(REPO_ROOT / "board.py")
+        missing_dir = self.state_dir / "never_created_dir"
+        missing_db = missing_dir / "board.db"
+        env = {
+            **os.environ,
+            "BOARD_STATE_DIR": str(missing_dir),
+            "BOARD_REMOTE": "http://127.0.0.1:1",
+        }
+        r = subprocess.run(
+            [sys.executable, board_py, "--db", str(missing_db), "--skill"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertNotIn("\x1b", r.stdout)
+        self.assertFalse(missing_dir.exists(), "--skill must not touch filesystem or DB")
+
+        # Parse flat YAML frontmatter
+        self.assertTrue(r.stdout.startswith("---\n"))
+        parts = r.stdout.split("\n---\n", 1)
+        self.assertEqual(len(parts), 2, "missing closing YAML frontmatter delimiter")
+        fm_lines = parts[0].splitlines()[1:]
+        fm: dict[str, str] = {}
+        for line in fm_lines:
+            self.assertFalse(line.startswith((" ", "\t", "-")), f"nested YAML disallowed: {line!r}")
+            self.assertIn(":", line)
+            k, v = line.split(":", 1)
+            fm[k.strip()] = v.strip()
+
+        self.assertEqual(fm.get("name"), "board")
+        self.assertEqual(fm.get("version"), board.__version__)
+        self.assertTrue(fm.get("description"))
+        self.assertEqual(fm.get("requires"), "python>=3.10, stdlib only")
+        self.assertIn("mkdir -p ~/.agents/skills/board && board --skill > ~/.agents/skills/board/SKILL.md", r.stdout)
+
+        # Anti-drift: every argparse subcommand must appear in --skill output
+        _, parser = board.build_cli_parser()
+        subcommands: list[str] = []
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                subcommands.extend(action.choices.keys())
+        self.assertGreater(len(subcommands), 0)
+        body = parts[1]
+        for sub in subcommands:
+            self.assertRegex(
+                body,
+                rf"(?<![A-Za-z0-9_-]){re.escape(sub)}(?![A-Za-z0-9_-])",
+                f"subcommand '{sub}' missing from board --skill output",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

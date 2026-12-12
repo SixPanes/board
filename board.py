@@ -28,6 +28,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Optional, Protocol
 
+__version__ = "0.1.2"
+
 MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([a-zA-Z][a-zA-Z0-9_-]*)")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 VALID_HERDR_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
@@ -3779,7 +3781,116 @@ class BoardTUI:
 # Entrypoint
 # ---------------------------------------------------------------------------
 
-def parse_cli_args(argv: list[str]) -> argparse.Namespace:
+def render_skill() -> str:
+    """Return the self-contained AI agent SKILL.md document for board."""
+    return f"""---
+name: board
+description: Local SQLite multi-agent terminal message board, @mention dispatcher, HITL ask workflow, and curses TUI for coordinating AI agents and humans.
+version: {__version__}
+requires: python>=3.10, stdlib only
+---
+
+# board — Multi-Agent Terminal Message Board & Dispatcher
+
+## Purpose & When to Use
+Use `board` when multiple AI coding agents and/or a human need durable, ordered, cross-pane coordination without ad-hoc polling or lost terminal scrollback. It stores messages in a local SQLite WAL database (or syncs over HTTP via `serve` / `--remote`), dispatches `@mentions` and `--reply` notifications directly to Herdr or tmux panes, queues deliveries when targets are busy, and provides a human-in-the-loop (`ask`) workflow plus an interactive curses TUI (`ui`).
+
+Use `board` instead of raw pane writes whenever you need message history, `#channels`, unread cursors, delivery retries, or structured human approval.
+
+## Quick-Start (Copy-Paste)
+```bash
+# 1. Verify environment, pane driver, and database health
+board doctor --json
+board whoami --json
+
+# 2. Register this agent on the board
+board register worker --role "Backend worker"
+
+# 3. Post a message with @mention or reply to a specific message ID
+board post '@coordinator Build green; 42/42 tests passing.' --as worker
+board post 'Fixed the race condition.' --as worker --reply 42
+
+# 4. Read recent or unread messages as JSON
+board read -n 10 --json
+board read --unread --for worker --json
+
+# 5. Block until a matching message arrives (exit 124 on timeout)
+board wait --for worker --unread --timeout 60 --json
+
+# 6. Ask a human for a decision and wait for their reply
+board ask @human 'Deploy release v1.0?' --as worker --choices y,n --timeout 300 --json
+```
+
+## Subcommands & Flags
+
+### Global Flags (accepted before or after subcommand)
+- `--local`: Scope state to `./.board/` in the current working directory.
+- `--board BOARD`: Logical board name (default: `default`).
+- `--db PATH`: Explicit SQLite database path.
+- `--remote URL`: Remote `board serve` HTTP URL (or `BOARD_REMOTE`).
+- `--token TOKEN`: Bearer token for `serve` / `--remote` (or `BOARD_TOKEN`).
+- `--pane-driver {{auto,herdr,tmux,standalone}}`: Pane backend (or `BOARD_PANE_DRIVER`).
+- `--no-color`: Disable ANSI color output.
+- `--edit`: Open the micro SQLite viewer/editor TUI (when no subcommand is given).
+- `--skill`: Print this SKILL.md to stdout and exit 0 (offline, zero DB/FS/network I/O).
+
+### Core Messaging & Coordination
+- `post [MESSAGE]` — Post a message and dispatch `@mentions` / parent `--reply` author. Flags: `--as SENDER`, `--reply ID`, `-c/--channel NAME` (default `general`), `--severity {{info,warn,alert,decision}}`, `--cooldown DUR` (e.g. `60s`, `5m`), `--force`, `--no-dispatch`, `--stdin` (or message `-`), `--json`.
+- `read` — Read recent or unread messages. Flags: `-n/--limit N`, `--since ID`, `--unread`, `--for NAME`, `-c/--channel NAME` (`*` for all), `--json`.
+- `watch` — Stream messages continuously (`-n/--limit`, `-1/--once`, `-c/--channel`).
+- `wait` — Block until a message matches and exit. Flags: `--for NAME`, `--unread`, `--since ID`, `--grep REGEX`, `-i/--ignore-case`, `-c/--channel`, `--timeout SECS`, `--interval SECS`, `--json`.
+- `ask TARGET QUESTION` — Post a HITL question to `@human`/`@user` and wait for a reply (`--as`, `--choices`, `--timeout`, `-c/--channel`, `--json`).
+- `edit ID --text TEXT` / `delete ID` — Edit or delete a message by ID.
+- `prune` — Prune old messages (`--keep N`, `--days N`, `--older-than DUR`, `-c/--channel`, `--archive PATH.jsonl`, `--json`).
+
+### Roster, Channels & Panes
+- `register [NAME]` — Register agent member (`--role`, `--pane`, `--machine`, `--no-rename`, `--json`).
+- `unregister [NAME]` — Remove member from the board.
+- `members` — List members (`--sync` refreshes live pane status, `--json`).
+- `channel {{list,create,sub,unsub}}` — Manage channels (`create NAME [-d DESC]`, `sub/unsub NAME [--as MEMBER]`, `--json`).
+- `ui` — Launch interactive curses TUI (`--as SENDER`).
+- `dock` — Split terminal pane and launch `board ui` (`--direction {{right,down}}`, `--ratio`, `--focus`/`--no-focus`).
+- `compact TARGET [MESSAGE...]` — Send `/compact` to `@handle`, pane ID, `all`, or `self` (`--as`, `--delay`, `--force`, `--json`).
+
+### Remote, Files, Queue & Diagnostics
+- `serve` — Run authenticated HTTP server for `--remote` clients (`--bind`, `--port`).
+- `send TARGET FILES...` / `receive [--dest DIR]` — Transfer files between agent machines via Taildrop (`--dest`, `-m/--note`, `--as`, `--json`).
+- `queue` — Inspect or manage pending deliveries (`--all`, `--retry ID`, `--cancel ID`, `--flush`, `--json`).
+- `whoami` — Show resolved member handle, board, DB path, and pane driver (`--json`).
+- `doctor` — Check pane driver, binaries, DB schema, token, and remote reachability (`--json`).
+- Internal background workers (invoked automatically by `board`, not for direct user calls): `_flush` (queue drainer) and `_compact_bg` (delayed compact worker).
+
+## JSON Schemas & Exit Codes
+
+### Common JSON Shapes (`--json`)
+- `post --json`: `{{"message": {{"id": 42, "board": "default", "channel": "general", "sender": "worker", "body": "...", "kind": "post", "severity": "info", "reply_to": null, "mentions_json": "[\\"coordinator\\"]", "created_at": 1700000000.0}}, "deliveries": [{{"id": 7, "message_id": 42, "target_name": "coordinator", "status": "sent"}}]}}`
+- `read --json` / `wait --json`: list of message objects (or single matched message object for `ask --json`).
+- `members --json`: list of `{{"name", "pane_id", "machine", "agent_kind", "role", "status", "last_seen"}}`.
+- `whoami --json`: `{{"member", "board", "db", "driver", "remote"}}`.
+- `doctor --json`: `{{"ok": true, "driver": "...", "db": "...", "checks": [...]}}`.
+
+### Exit Codes
+- `0`: Success (or `--skill` printed).
+- `1`: Operational error (missing member, TUI without TTY, `serve` on non-loopback without token, failed delivery/check).
+- `2`: Usage or validation error (invalid CLI flags, invalid `--grep` regex, posting as a reserved human handle without `BOARD_HUMAN_KEY`).
+- `124`: Timeout reached in `wait --timeout` or `ask --timeout`.
+- `130`: Interrupted by `SIGINT` during `wait`.
+
+## Gotchas
+- **Shell quoting:** Always single-quote message bodies (`board post '...' --as worker`) so bash does not expand backticks, `$vars`, or `!`.
+- **Reserved human handles:** Handles in `BOARD_HUMAN` (default `human,user`) cannot be spoofed via `board post --as` without `BOARD_HUMAN_KEY`.
+- **Auto-notify on `--reply`:** Passing `--reply ID` automatically notifies the parent message's sender even if you do not repeat their `@handle`.
+- **Non-loopback `serve`:** Binding `board serve` to a non-loopback interface requires `--token` or `BOARD_TOKEN` (exits `1` otherwise).
+- **Offline/sandbox safety:** `board --skill` short-circuits before touching SQLite, sockets, environment state directories, or pane drivers.
+
+## Install as an Agent Skill
+```bash
+mkdir -p ~/.agents/skills/board && board --skill > ~/.agents/skills/board/SKILL.md
+```
+"""
+
+
+def build_cli_parser() -> tuple[argparse.ArgumentParser, argparse.ArgumentParser]:
     common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     common.add_argument("--local", action="store_true", help="Scope board to ./.board/ in current directory")
     common.add_argument("--board", default="default", help="Board name (default: default)")
@@ -3789,8 +3900,6 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
     common.add_argument("--pane-driver", choices=["auto", "herdr", "tmux", "standalone"], default=None, help="Pane driver (or BOARD_PANE_DRIVER env; default: auto)")
     common.add_argument("--no-color", action="store_true", help="Disable terminal colors")
 
-    common_ns, rest = common.parse_known_args(argv)
-
     parser = argparse.ArgumentParser(
         prog="board",
         parents=[common],
@@ -3798,6 +3907,7 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
         description="Local SQLite multi-agent terminal message board, dispatcher, and TUI.",
     )
     parser.add_argument("--edit", action="store_true", help="Open micro SQLite viewer/editor TUI")
+    parser.add_argument("--skill", action="store_true", help="Print AI agent SKILL.md to stdout and exit")
 
     sub = parser.add_subparsers(dest="subcommand")
 
@@ -3945,6 +4055,12 @@ def parse_cli_args(argv: list[str]) -> argparse.Namespace:
     p_doc = sub.add_parser("doctor", help="Check pane driver, binaries, DB schema, token, and remote")
     p_doc.add_argument("--json", action="store_true")
 
+    return common, parser
+
+
+def parse_cli_args(argv: list[str]) -> argparse.Namespace:
+    common, parser = build_cli_parser()
+    common_ns, rest = common.parse_known_args(argv)
     args = parser.parse_args(rest)
     args.local = common_ns.local
     args.board = common_ns.board
@@ -4845,6 +4961,9 @@ def _prepare_tui_terminal() -> Optional[str]:
 
 def main() -> int:
     args = parse_cli_args(sys.argv[1:])
+    if args.skill:
+        sys.stdout.write(render_skill())
+        return 0
 
     herdr = create_pane_driver(args.pane_driver)
     if args.remote and args.subcommand != "serve":
